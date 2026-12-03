@@ -50,9 +50,19 @@ describe('DAX built from names', () => {
       'EVALUATE\nTOPN(20, SUMMARIZECOLUMNS(' +
         "'Date'[Month], 'Customer'[Chain], " +
         'TREATAS({"Strawberry jam", "Shots ""Ginger""", 5, TRUE()}, \'Product\'[Name]), ' +
-        "FILTER(ALL('Date'[Date]), 'Date'[Date] >= DATE(2026, 10, 1) && 'Date'[Date] <= DATE(2026, 12, 31)), " +
-        '"__v1", [Sales Amount], "__v2", [Gross Margin]), [__v2], ASC)',
+        "FILTER(ALL('Date'[Date]), 'Date'[Date] >= DATE(2026, 10, 1) && 'Date'[Date] < DATE(2026, 12, 31) + 1), " +
+        '"__v1", [Sales Amount], "__v2", [Gross Margin]), [__v2], ASC)\nORDER BY [__v2] ASC',
     );
+  });
+
+  it('sorts in the DAX itself without topN when an order is asked for, and not at all without one', () => {
+    expect(summarizeDax({ measures: ['Sales'], groupBy: [{ table: 'S', column: 'Store' }], order: 'asc' })).toBe(
+      "EVALUATE\nSUMMARIZECOLUMNS('S'[Store], \"__v1\", [Sales])\nORDER BY [__v1] ASC",
+    );
+    expect(summarizeDax({ measures: ['Sales', 'Margin'], orderBy: 'Margin' })).toBe(
+      'EVALUATE\nSUMMARIZECOLUMNS("__v1", [Sales], "__v2", [Margin])\nORDER BY [__v2] DESC',
+    );
+    expect(summarizeDax({ measures: ['Sales'] })).toBe('EVALUATE\nSUMMARIZECOLUMNS("__v1", [Sales])');
   });
 
   it('refuses an orderBy that is not one of the measures, control characters and impossible dates', async () => {
@@ -177,7 +187,23 @@ describe('workspaces, reports and models', () => {
     expect(result.structuredContent).toEqual({
       workspaces: [{ id: W, name: 'Sales Nordic', type: 'Workspace', isReadOnly: false, isOnDedicatedCapacity: true }],
       count: 1,
+      complete: true,
     });
+  });
+
+  it('says the list of workspaces is not complete when Power BI gives a full page, and find is then not complete', async () => {
+    const full = Array.from({ length: 5000 }, (_, i) => ({ id: `w${i}`, name: i === 0 ? 'Sales' : `Other ${i}` }));
+    const { gw } = gateway({
+      [`GET ${BASE}/groups`]: { body: { value: full } },
+      [`GET ${BASE}/reports`]: { body: { value: [] } },
+      [`GET ${BASE}/datasets`]: { body: { value: [] } },
+      [`GET ${BASE}/groups/w0/reports`]: { body: { value: [] } },
+      [`GET ${BASE}/groups/w0/datasets`]: { body: { value: [] } },
+    });
+    const list = await gw.callTool('list_workspaces', { nameContains: 'sales' });
+    expect(list.structuredContent).toMatchObject({ count: 1, complete: false });
+    const found = await gw.callTool('find', { name: 'x', workspaceNameContains: 'sales' });
+    expect(found.structuredContent).toMatchObject({ workspacesTotal: 1, workspacesSearched: 1, complete: false });
   });
 
   it('reads reports of My workspace without a workspace id, and of a workspace with one', async () => {

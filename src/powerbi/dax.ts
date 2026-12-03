@@ -184,7 +184,8 @@ function filterTable(filter: Filter): string {
   }
   const conditions = [
     ...(filter.from !== undefined ? [`${column} >= ${dateLiteral(filter.from)}`] : []),
-    ...(filter.to !== undefined ? [`${column} <= ${dateLiteral(filter.to)}`] : []),
+    // `to` is inclusive: on a column with date and time the whole last day counts, so it is "before the next day".
+    ...(filter.to !== undefined ? [`${column} < ${dateLiteral(filter.to)} + 1`] : []),
   ];
   return `FILTER(ALL(${column}), ${conditions.join(' && ')})`;
 }
@@ -212,8 +213,12 @@ export function summarizeDax(input: SummarizeInput): string {
   ];
   const table = `SUMMARIZECOLUMNS(${args.join(', ')})`;
   const direction = input.order === 'asc' ? 'ASC' : 'DESC';
-  const body = input.topN === undefined ? table : `TOPN(${input.topN}, ${table}, [${valueName(orderIndex)}], ${direction})`;
-  return `EVALUATE\n${body}`;
+  const orderColumn = `[${valueName(orderIndex)}]`;
+  const body = input.topN === undefined ? table : `TOPN(${input.topN}, ${table}, ${orderColumn}, ${direction})`;
+  // Sorted by Power BI itself, so the first rows are the right ones also when the answer is cut at MAX_ROWS (TOPN does
+  // not sort its rows either).
+  const ordered = input.topN !== undefined || input.orderBy !== undefined || input.order !== undefined;
+  return ordered ? `EVALUATE\n${body}\nORDER BY ${orderColumn} ${direction}` : `EVALUATE\n${body}`;
 }
 
 function compare(a: Cell, b: Cell): number {

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.1
+
+Fixes from the review of 0.1.0 (#10), and two exports for a host.
+
+- `powerbi_summarize`: the end date `to` is inclusive also on a column with date and time (`< DATE(...) + 1`).
+- `powerbi_summarize`: with `topN`, `orderBy` or `order` the DAX itself has `ORDER BY`, so the first rows are the
+  right ones also when the answer is cut at 10,000 rows.
+- `powerbi_list_workspaces` says `complete: false` when the list stops at 5,000 workspaces, and `powerbi_find` is
+  then not complete either.
+- `./gateway` exports `POWERBI_DELEGATED_PERMISSIONS`, `POWERBI_RESOURCE` and `QUERY_NOT_ACCEPTED`.
+
 ## 0.1.0
 
 First version, built from the MCP server template.

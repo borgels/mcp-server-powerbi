@@ -66,6 +66,7 @@ const workspaceShape = z.strictObject({
 export const workspacesOutputShape = {
   workspaces: z.array(workspaceShape),
   count: z.number().int(),
+  complete: z.boolean().describe('False when the list stops at 5000 workspaces and there may be more: narrow with nameContains.'),
 };
 
 function workspace(raw: Raw) {
@@ -82,10 +83,10 @@ export const MAX_WORKSPACES = 5000;
 
 export async function listWorkspaces(client: UpstreamClient, input: { nameContains?: string }) {
   const answer = await client.get('/groups', { $top: MAX_WORKSPACES });
-  const workspaces = listOf(answer)
-    .map(workspace)
-    .filter(item => item.id !== '' && contains(item.name, input.nameContains));
-  return { workspaces, count: workspaces.length };
+  const raw = listOf(answer);
+  const workspaces = raw.map(workspace).filter(item => item.id !== '' && contains(item.name, input.nameContains));
+  // Power BI gives at most $top workspaces; a full page may have more behind it.
+  return { workspaces, count: workspaces.length, complete: raw.length < MAX_WORKSPACES };
 }
 
 // ---- Reports ----
@@ -233,7 +234,8 @@ export async function find(
   input: { name: string; workspaceNameContains?: string; maxWorkspaces?: number },
 ) {
   const limit = input.maxWorkspaces ?? DEFAULT_FIND_WORKSPACES;
-  const all = (await listWorkspaces(client, { nameContains: input.workspaceNameContains })).workspaces;
+  const listed = await listWorkspaces(client, { nameContains: input.workspaceNameContains });
+  const all = listed.workspaces;
   const searched = all.slice(0, limit);
   const scopes: Array<{ id?: string; name: string | null }> = [
     ...(input.workspaceNameContains === undefined ? [{ name: 'My workspace' }] : []),
@@ -285,6 +287,6 @@ export async function find(
     workspacesTotal: all.length,
     workspacesSearched: searched.length,
     workspacesFailed: failed,
-    complete: searched.length === all.length && failed === 0,
+    complete: listed.complete && searched.length === all.length && failed === 0,
   };
 }
