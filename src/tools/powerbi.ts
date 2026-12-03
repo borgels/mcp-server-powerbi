@@ -2,23 +2,59 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod/v4';
 import {
   READ_TOOL_ANNOTATIONS,
+  REFRESH_TOOL_ANNOTATIONS,
   UNTRUSTED_CONTENT_NOTE,
   UNTRUSTED_RESULT_NOTE,
   WRITE_TOOL_ANNOTATIONS,
-} from '../example/annotations.js';
-import { assertAuditLogWritable, auditTarget, newRequestId, writeAuditEvent } from '../example/audit.js';
-import { readOnlyClient, type UpstreamClient } from '../example/client.js';
+} from '../powerbi/annotations.js';
+import { assertAuditLogWritable, auditTarget, newRequestId, writeAuditEvent } from '../powerbi/audit.js';
+import { readOnlyClient, type UpstreamClient } from '../powerbi/client.js';
 import type { ActAs } from '../act-as.js';
 import { formatUnknownError, type SecretRedactor } from '../errors.js';
-import { getInvoice, invoiceOutputShape } from '../example/invoices.js';
-import { createItem, createItems, getItem, itemPriceRow, PRICE_BATCH_CHUNK, setItemPrices } from '../example/items.js';
-import { batchChangedNothing, batchItems, batchOutputShape, batchSummary, type BatchOutcome } from '../batch.js';
-import { checkInputPolicy, checkToolPolicy, isToolDisabled, redactInScope, runInCallScope, validatePolicyConfig } from '../example/policy.js';
+import {
+  DEFAULT_FIND_WORKSPACES,
+  MAX_FIND_WORKSPACES,
+  datasetOutputShape,
+  datasetsOutputShape,
+  find,
+  findOutputShape,
+  getDataset,
+  idSchema,
+  listDatasets,
+  listReports,
+  listWorkspaces,
+  pagesOutputShape,
+  reportPages,
+  reportsOutputShape,
+  workspacesOutputShape,
+} from '../powerbi/resources.js';
+import {
+  DEFAULT_MAX_ROWS,
+  MAX_QUERY_LENGTH,
+  MAX_ROWS,
+  modelColumns,
+  modelColumnsOutputShape,
+  queryOutputShape,
+  runQuery,
+  summarize,
+  summarizeInputShape,
+  summarizeOutputShape,
+} from '../powerbi/dax.js';
+import {
+  DEFAULT_HISTORY,
+  MAX_HISTORY,
+  refreshHistory,
+  refreshHistoryOutputShape,
+  refreshSchedule,
+  refreshScheduleOutputShape,
+  startRefresh,
+  startRefreshOutputShape,
+} from '../powerbi/refresh.js';
+import { batchChangedNothing, batchSummary, type BatchOutcome } from '../batch.js';
+import { checkInputPolicy, checkToolPolicy, isToolDisabled, redactInScope, runInCallScope, validatePolicyConfig } from '../powerbi/policy.js';
 
-const MAX_ID_LENGTH = 200;
-const idSchema = z.string().trim().min(1).max(MAX_ID_LENGTH);
 
-type ToolAnnotations = typeof READ_TOOL_ANNOTATIONS | typeof WRITE_TOOL_ANNOTATIONS;
+type ToolAnnotations = typeof READ_TOOL_ANNOTATIONS | typeof WRITE_TOOL_ANNOTATIONS | typeof REFRESH_TOOL_ANNOTATIONS;
 
 /**
  * One upstream request a tool may make: `read` or `write`, the HTTP method
@@ -32,7 +68,7 @@ export interface UpstreamOperation {
   path: string;
 }
 
-/** A client that carries the redactor of its instance (ExampleClient does). */
+/** A client that carries the redactor of its instance (PowerbiClient does). */
 export interface RedactingClient extends UpstreamClient {
   readonly redactor: SecretRedactor;
 }
@@ -42,7 +78,7 @@ export interface RedactingClient extends UpstreamClient {
  * point: same input schema, same handler, same policy and audit path.
  */
 export interface ToolDefinition<S extends z.ZodRawShape = z.ZodRawShape> {
-  /** MCP tool name (`example_*`). The gateway exposes it without the prefix. */
+  /** MCP tool name (`powerbi_*`). The gateway exposes it without the prefix. */
   name: string;
   title: string;
   description: string;
@@ -51,7 +87,7 @@ export interface ToolDefinition<S extends z.ZodRawShape = z.ZodRawShape> {
   inputSchema: z.ZodObject;
   /**
    * The fixed form of the tool's answer (MCP outputSchema), when it has one: the handler maps the vendor's response
-   * into exactly this shape (src/example/invoices.ts has the conventions for amounts and dates). Declared on the MCP
+   * into exactly this shape (src/powerbi/invoices.ts has the conventions for amounts and dates). Declared on the MCP
    * server's tool and in the gateway catalog; an answer that does not fit is never refused, it goes on as text only
    * (mcpToolResult). Leave it out for a tool that passes the vendor's data on as it is.
    */
@@ -97,86 +133,224 @@ function defineTool<S extends z.ZodRawShape>(definition: Omit<ToolDefinition<S>,
   } as unknown as ToolDefinition;
 }
 
-export const EXAMPLE_TOOLS: ToolDefinition[] = [
+const workspaceIdInput = idSchema('workspaceId')
+  .optional()
+  .describe('Workspace id (a GUID). Leave out for the person\'s own "My workspace".');
+const datasetIdInput = idSchema('datasetId').describe('Semantic model (dataset) id, a GUID.');
+const nameContainsInput = z.string().trim().min(1).max(200).optional().describe('Only those whose name contains this text (case-insensitive).');
+const maxRowsInput = z
+  .number()
+  .int()
+  .min(1)
+  .max(MAX_ROWS)
+  .optional()
+  .describe(`Most rows to return (default ${DEFAULT_MAX_ROWS}, at most ${MAX_ROWS}). Aggregate in DAX rather than reading many rows.`);
+
+/** Every request a DAX tool makes: Execute Queries, with or without a workspace. */
+const EXECUTE_QUERIES: readonly UpstreamOperation[] = [
+  { access: 'read', method: 'POST', path: '/groups/{workspaceId}/datasets/{datasetId}/executeQueries' },
+  { access: 'read', method: 'POST', path: '/datasets/{datasetId}/executeQueries' },
+];
+
+export const POWERBI_TOOLS: ToolDefinition[] = [
   defineTool({
-    name: 'example_get_item',
-    title: 'Get Item (Example)',
-    description: 'Fetch one item by id, optionally with its history.',
-    inputShape: {
-      itemId: idSchema.describe('Item id.'),
-      includeHistory: z.boolean().optional().describe('Also read the item history. A failed history read is reported in the result.'),
-    },
+    name: 'powerbi_list_workspaces',
+    title: 'List workspaces (Power BI)',
+    description: 'List the Power BI workspaces the signed-in person can see, optionally filtered by name.',
+    inputShape: { nameContains: nameContainsInput },
+    outputShape: workspacesOutputShape,
     annotations: READ_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
-    summary: 'Fetched item.',
+    summary: 'Listed workspaces.',
+    upstream: [{ access: 'read', method: 'GET', path: '/groups' }],
+    handler: async (client, input) => listWorkspaces(client, input),
+  }),
+  defineTool({
+    name: 'powerbi_list_reports',
+    title: 'List reports (Power BI)',
+    description:
+      'List the reports in a workspace (or in "My workspace"), with the semantic model each report reads. Use the datasetId to query the numbers behind a report.',
+    inputShape: { workspaceId: workspaceIdInput, nameContains: nameContainsInput },
+    outputShape: reportsOutputShape,
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Listed reports.',
     upstream: [
-      { access: 'read', method: 'GET', path: '/items/{itemId}' },
-      { access: 'read', method: 'GET', path: '/items/{itemId}/history' },
+      { access: 'read', method: 'GET', path: '/groups/{workspaceId}/reports' },
+      { access: 'read', method: 'GET', path: '/reports' },
     ],
-    handler: async (client, input) => getItem(client, input),
+    handler: async (client, input) => listReports(client, input),
   }),
   defineTool({
-    name: 'example_get_invoice',
-    title: 'Get Invoice (Example)',
-    description: 'Fetch one invoice by id: number, dates, currency and total, in a fixed form.',
+    name: 'powerbi_report_pages',
+    title: 'Report pages (Power BI)',
+    description: 'List the pages of a report, in the order they are shown, to see what the report covers.',
     inputShape: {
-      invoiceId: idSchema.describe('Invoice id.'),
+      workspaceId: workspaceIdInput,
+      reportId: idSchema('reportId').describe('Report id, a GUID.'),
     },
-    outputShape: invoiceOutputShape,
+    outputShape: pagesOutputShape,
     annotations: READ_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
-    summary: 'Fetched invoice.',
-    upstream: [{ access: 'read', method: 'GET', path: '/invoices/{invoiceId}' }],
-    handler: async (client, input) => getInvoice(client, input),
+    summary: 'Listed report pages.',
+    upstream: [
+      { access: 'read', method: 'GET', path: '/groups/{workspaceId}/reports/{reportId}/pages' },
+      { access: 'read', method: 'GET', path: '/reports/{reportId}/pages' },
+    ],
+    handler: async (client, input) => reportPages(client, input),
   }),
   defineTool({
-    name: 'example_create_item',
-    title: 'Create Item (Example)',
-    description:
-      'Create a new item. Requires write access on this instance; confirm with the user before creating.',
+    name: 'powerbi_list_datasets',
+    title: 'List semantic models (Power BI)',
+    description: 'List the semantic models (datasets) in a workspace (or in "My workspace"): owner, refreshable, row-level security.',
+    inputShape: { workspaceId: workspaceIdInput, nameContains: nameContainsInput },
+    outputShape: datasetsOutputShape,
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Listed semantic models.',
+    upstream: [
+      { access: 'read', method: 'GET', path: '/groups/{workspaceId}/datasets' },
+      { access: 'read', method: 'GET', path: '/datasets' },
+    ],
+    handler: async (client, input) => listDatasets(client, input),
+  }),
+  defineTool({
+    name: 'powerbi_get_dataset',
+    title: 'Get semantic model (Power BI)',
+    description: 'Get one semantic model (dataset): name, owner, whether it can be refreshed and whether it has row-level security.',
+    inputShape: { workspaceId: workspaceIdInput, datasetId: datasetIdInput },
+    outputShape: datasetOutputShape,
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Fetched semantic model.',
+    upstream: [
+      { access: 'read', method: 'GET', path: '/groups/{workspaceId}/datasets/{datasetId}' },
+      { access: 'read', method: 'GET', path: '/datasets/{datasetId}' },
+    ],
+    handler: async (client, input) => getDataset(client, input),
+  }),
+  defineTool({
+    name: 'powerbi_find',
+    title: 'Find reports and models (Power BI)',
+    description: `Find reports and semantic models by name across the workspaces the person can see and "My workspace". Searches at most ${MAX_FIND_WORKSPACES} workspaces (default ${DEFAULT_FIND_WORKSPACES}); the answer says whether every workspace was searched.`,
     inputShape: {
-      name: z.string().trim().min(1).max(200).describe('Item name.'),
-      description: z.string().trim().max(2000).optional().describe('Optional description.'),
+      name: z.string().trim().min(1).max(200).describe('Text the report or model name contains (case-insensitive), e.g. "sales".'),
+      workspaceNameContains: nameContainsInput.describe('Only search workspaces whose name contains this text.'),
+      maxWorkspaces: z
+        .number()
+        .int()
+        .min(1)
+        .max(MAX_FIND_WORKSPACES)
+        .optional()
+        .describe(`Most workspaces to search (default ${DEFAULT_FIND_WORKSPACES}).`),
     },
-    annotations: WRITE_TOOL_ANNOTATIONS,
+    outputShape: findOutputShape,
+    annotations: READ_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
-    summary: 'Created item.',
-    upstream: [{ access: 'write', method: 'POST', path: '/items' }],
-    handler: async (client, input) => createItem(client, input),
+    summary: 'Searched reports and semantic models.',
+    upstream: [
+      { access: 'read', method: 'GET', path: '/groups' },
+      { access: 'read', method: 'GET', path: '/groups/{workspaceId}/reports' },
+      { access: 'read', method: 'GET', path: '/groups/{workspaceId}/datasets' },
+      { access: 'read', method: 'GET', path: '/reports' },
+      { access: 'read', method: 'GET', path: '/datasets' },
+    ],
+    handler: async (client, input) => find(client, input),
   }),
   defineTool({
-    name: 'example_create_items',
-    title: 'Create Items (Example)',
+    name: 'powerbi_model_columns',
+    title: 'Model tables and columns (Power BI)',
     description:
-      'Create up to 200 items in one call. Every row is checked before anything is sent; the answer has one outcome per row (ok, failed with the reason, or unknown: may have been created). Repeat only rows that failed. Requires write access on this instance; confirm with the user before creating.',
-    inputShape: {
-      items: batchItems(
-        z.strictObject({
-          name: z.string().trim().min(1).max(200).describe('Item name.'),
-          description: z.string().trim().max(2000).optional().describe('Optional description.'),
-        }),
-      ),
-    },
-    outputShape: batchOutputShape(),
-    annotations: WRITE_TOOL_ANNOTATIONS,
+      'List the tables and columns of a semantic model, to write a DAX query or a summary. Measures are not listed by this API: use the measure names shown in the report, or ask the person.',
+    inputShape: { workspaceId: workspaceIdInput, datasetId: datasetIdInput },
+    outputShape: modelColumnsOutputShape,
+    annotations: READ_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
-    summary: 'Created items.',
-    upstream: [{ access: 'write', method: 'POST', path: '/items' }],
-    batch: { maxItems: 200, itemLogFields: [] },
-    handler: async (client, input) => createItems(client, input),
+    summary: 'Listed model tables and columns.',
+    upstream: EXECUTE_QUERIES,
+    handler: async (client, input) => modelColumns(client, input),
   }),
   defineTool({
-    name: 'example_set_item_prices',
-    title: 'Set Item Prices (Example)',
-    description: `Set the price of up to 200 items in one call, through the API's batch endpoint (${PRICE_BATCH_CHUNK} rows per request). Every row is checked before anything is sent; the answer has one outcome per row (ok, failed with the reason, or unknown: may have been changed). Repeat only rows that failed. Requires write access on this instance; confirm with the user before changing prices.`,
-    inputShape: { items: batchItems(itemPriceRow) },
-    outputShape: batchOutputShape(),
-    annotations: WRITE_TOOL_ANNOTATIONS,
+    name: 'powerbi_summarize',
+    title: 'Summarize measures (Power BI)',
+    description:
+      'Compute measures of a semantic model grouped by columns, with filters on values or a date range, optionally the top N: for example sales by month and region this year. Built from names, not DAX: give the measure, table and column names as they are in the model. Row-level security applies to the person.',
+    inputShape: { workspaceId: workspaceIdInput, datasetId: datasetIdInput, ...summarizeInputShape, maxRows: maxRowsInput },
+    outputShape: summarizeOutputShape,
+    annotations: READ_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
-    summary: 'Set item prices.',
-    upstream: [{ access: 'write', method: 'POST', path: '/items/batch' }],
-    batch: { maxItems: 200, itemLogFields: ['itemId', 'price'] },
-    handler: async (client, input) => setItemPrices(client, input),
+    summary: 'Summarized measures.',
+    upstream: EXECUTE_QUERIES,
+    handler: async (client, input) => summarize(client, input),
+  }),
+  defineTool({
+    name: 'powerbi_query',
+    title: 'Run a DAX query (Power BI)',
+    description:
+      'Run one DAX query (EVALUATE ...) against a semantic model and get the rows. Use for what powerbi_summarize cannot express, for example a scenario with DEFINE MEASURE. Needs Read and Build permission on the model; row-level security applies to the person. Aggregate in the query: at most 100,000 rows per query.',
+    inputShape: {
+      workspaceId: workspaceIdInput,
+      datasetId: datasetIdInput,
+      query: z.string().trim().min(1).max(MAX_QUERY_LENGTH).describe('One DAX query, e.g. EVALUATE SUMMARIZECOLUMNS(...).'),
+      maxRows: maxRowsInput,
+    },
+    outputShape: queryOutputShape,
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Ran DAX query.',
+    upstream: EXECUTE_QUERIES,
+    broad: true,
+    handler: async (client, input) => runQuery(client, input),
+  }),
+  defineTool({
+    name: 'powerbi_refresh_history',
+    title: 'Refresh history (Power BI)',
+    description: 'The latest refreshes of a semantic model: when they ran, whether they completed or failed, and why a refresh failed.',
+    inputShape: {
+      workspaceId: workspaceIdInput,
+      datasetId: datasetIdInput,
+      top: z.number().int().min(1).max(MAX_HISTORY).optional().describe(`How many refreshes, newest first (default ${DEFAULT_HISTORY}).`),
+    },
+    outputShape: refreshHistoryOutputShape,
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Fetched refresh history.',
+    upstream: [
+      { access: 'read', method: 'GET', path: '/groups/{workspaceId}/datasets/{datasetId}/refreshes' },
+      { access: 'read', method: 'GET', path: '/datasets/{datasetId}/refreshes' },
+    ],
+    handler: async (client, input) => refreshHistory(client, input),
+  }),
+  defineTool({
+    name: 'powerbi_refresh_schedule',
+    title: 'Refresh schedule (Power BI)',
+    description: 'When a semantic model is refreshed automatically: on or off, weekdays, times and time zone.',
+    inputShape: { workspaceId: workspaceIdInput, datasetId: datasetIdInput },
+    outputShape: refreshScheduleOutputShape,
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Fetched refresh schedule.',
+    upstream: [
+      { access: 'read', method: 'GET', path: '/groups/{workspaceId}/datasets/{datasetId}/refreshSchedule' },
+      { access: 'read', method: 'GET', path: '/datasets/{datasetId}/refreshSchedule' },
+    ],
+    handler: async (client, input) => refreshSchedule(client, input),
+  }),
+  defineTool({
+    name: 'powerbi_refresh_dataset',
+    title: 'Refresh a semantic model (Power BI)',
+    description:
+      'Start a refresh of a semantic model now, so it loads its data again from its sources. Changes nothing else. Power BI allows 8 on-demand refreshes per model per day on Pro (48 on Premium or Fabric capacity). Follow it with powerbi_refresh_history. Requires write access on this instance.',
+    inputShape: { workspaceId: workspaceIdInput, datasetId: datasetIdInput },
+    outputShape: startRefreshOutputShape,
+    annotations: REFRESH_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: false,
+    summary: 'Started a refresh.',
+    upstream: [
+      { access: 'write', method: 'POST', path: '/groups/{workspaceId}/datasets/{datasetId}/refreshes' },
+      { access: 'write', method: 'POST', path: '/datasets/{datasetId}/refreshes' },
+    ],
+    handler: async (client, input) => startRefresh(client, input),
   }),
 ];
 
@@ -188,12 +362,12 @@ export function asBatchOutcome(tool: ToolDefinition, data: unknown): BatchOutcom
 }
 
 export function findTool(name: string): ToolDefinition | undefined {
-  return EXAMPLE_TOOLS.find(tool => tool.name === name);
+  return POWERBI_TOOLS.find(tool => tool.name === name);
 }
 
 /** Validate the tool policy environment. Cheap; runs for every server instance. */
 export function validateToolConfig(): void {
-  validatePolicyConfig(EXAMPLE_TOOLS.map(tool => tool.name));
+  validatePolicyConfig(POWERBI_TOOLS.map(tool => tool.name));
 }
 
 /**
@@ -207,9 +381,9 @@ export function validateStartupConfig(): void {
   assertAuditLogWritable();
 }
 
-/** Tools enabled on this instance (EXAMPLE_DISABLED_TOOLS removes them entirely). */
+/** Tools enabled on this instance (POWERBI_DISABLED_TOOLS removes them entirely). */
 export function enabledTools(): ToolDefinition[] {
-  return EXAMPLE_TOOLS.filter(tool => !isToolDisabled(tool.name));
+  return POWERBI_TOOLS.filter(tool => !isToolDisabled(tool.name));
 }
 
 export function registerTools(server: McpServer, client: RedactingClient): void {

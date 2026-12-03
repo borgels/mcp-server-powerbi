@@ -5,16 +5,16 @@
 // it where a number or a switch was expected.
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { FRAGMENT_LENGTH, MAX_REDACT_DEPTH, redactDeep, SecretRedactor } from '../src/errors.js';
-import { createExampleGateway, type GatewayToolResult } from '../src/gateway.js';
+import { createPowerbiGateway, type GatewayToolResult } from '../src/gateway.js';
 import { BASE, gateway } from './helpers.js';
 
-const KEY = `tenant"a\\kEy-${'Q7'.repeat(10)}-ZZtop-0123456789`;
+const KEY = `tnt"a\\kEy-${'Q7'.repeat(10)}-ZZtop-0123456789`;
 const FRAGMENT = KEY.slice(0, 12);
 const originalEnv = { ...process.env };
 
 beforeEach(() => {
   for (const name of Object.keys(process.env)) {
-    if (name.startsWith('EXAMPLE_')) delete process.env[name];
+    if (name.startsWith('POWERBI_')) delete process.env[name];
   }
 });
 
@@ -49,34 +49,46 @@ function leaks(value: unknown): string[] {
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
 
-/** The upstream: each item id answers through one channel. */
+/** The upstream: each dataset id answers through one channel. */
 const upstream: typeof fetch = async (input, init) => {
   const url = String(input).split('?')[0] ?? '';
   const path = url.slice(BASE.length);
-  if (init?.method === 'POST') return json({ id: 'new', echo: KEY, [KEY]: FRAGMENT }, 201);
+  if (init?.method === 'POST' && path.endsWith('/executeQueries')) {
+    return json({ results: [{ tables: [{ rows: [{ [KEY]: FRAGMENT, '[x]': KEY, [`[${FRAGMENT}]`]: { deeper: [KEY] } }] }] }] });
+  }
+  if (init?.method === 'POST') {
+    return new Response(null, { status: 202, headers: { requestid: FRAGMENT, location: `${BASE}/refreshes/${KEY}` } });
+  }
   switch (path) {
-    case '/items/echo':
-      return json({ name: KEY, fragment: FRAGMENT, [KEY]: 1, [`k ${FRAGMENT}`]: { deeper: [FRAGMENT, KEY] } });
-    case '/items/error':
+    case '/groups':
+      return json({ value: [{ id: 'w-echo', name: KEY }, { id: 'w-error', name: FRAGMENT }] });
+    case '/reports':
+    case '/groups/w-echo/reports':
+      return json({ value: [{ id: KEY, name: `report ${KEY}`, webUrl: `https://app.powerbi.com/${FRAGMENT}` }] });
+    case '/datasets':
+    case '/groups/w-echo/datasets':
+      return json({ value: [{ id: 'd1', name: `model ${FRAGMENT}`, configuredBy: KEY }] });
+    case '/groups/w-error/reports':
+    case '/groups/w-error/datasets':
+      return json({ message: `Rejected ${KEY}`, code: FRAGMENT }, 403);
+    case '/datasets/echo':
+      return json({ configuredBy: FRAGMENT, name: KEY, [KEY]: 1, [`k ${FRAGMENT}`]: { deeper: [FRAGMENT, KEY] } });
+    case '/datasets/echo/refreshes':
+      return json({ value: [{ requestId: FRAGMENT, status: 'Failed', serviceExceptionJson: `{"errorDescription":"${KEY}"}` }] });
+    case '/datasets/echo/refreshSchedule':
+      return json({ days: [KEY], times: [FRAGMENT], localTimeZoneId: KEY, enabled: true });
+    case '/datasets/error':
       return json({ message: `Rejected ${KEY}`, code: FRAGMENT, details: { [KEY]: FRAGMENT } }, 400);
-    case '/items/unauthorised':
+    case '/datasets/unauthorised':
       return json({ code: FRAGMENT, error: FRAGMENT }, 401);
-    case '/items/big-error':
+    case '/datasets/big-error':
       return new Response(`${' '.repeat(70_000)}${KEY}`, { status: 500, headers: { 'content-type': 'text/plain' } });
-    case '/items/big':
+    case '/datasets/big':
       return new Response(`"${' '.repeat(2_000)}${KEY}"`, { status: 200, headers: { 'content-type': 'application/json' } });
-    case '/items/redirect':
+    case '/datasets/redirect':
       return new Response(null, { status: 302, headers: { location: `https://elsewhere.test/${FRAGMENT}?k=${KEY}` } });
-    case '/items/network':
+    case '/datasets/network':
       throw new TypeError(`fetch failed for ${KEY}`, { cause: Object.assign(new Error(`connect ${FRAGMENT}`), { code: FRAGMENT }) });
-    case '/items/combined':
-      return json({ name: 'ok' });
-    case '/items/combined/history':
-      return json({ message: `history rejected ${FRAGMENT}`, code: FRAGMENT }, 401);
-    case '/items/combined-redirect':
-      return json({ name: 'ok' });
-    case '/items/combined-redirect/history':
-      return new Response(null, { status: 307, headers: { location: `/${FRAGMENT}` } });
     default:
       return json({ message: `no stub ${KEY}` }, 404);
   }
@@ -85,8 +97,8 @@ const upstream: typeof fetch = async (input, init) => {
 describe('no piece of the key leaves an instance', () => {
   it('holds for every channel: results, errors, nested failures and audit records', async () => {
     const records: unknown[] = [];
-    const gw = createExampleGateway({
-      apiKey: KEY,
+    const gw = createPowerbiGateway({
+      accessToken: KEY,
       baseUrl: BASE,
       fetchImpl: upstream,
       maxAttempts: 1,
@@ -94,17 +106,23 @@ describe('no piece of the key leaves an instance', () => {
       policy: { enableWrites: true, audit: record => void records.push(record) },
     });
     const results: GatewayToolResult[] = [];
-    for (const itemId of ['echo', 'error', 'unauthorised', 'big-error', 'big', 'redirect', 'network', 'missing']) {
-      results.push(await gw.callTool('get_item', { itemId }, { caller: `caller ${KEY}`, requestId: FRAGMENT }));
+    for (const datasetId of ['echo', 'error', 'unauthorised', 'big-error', 'big', 'redirect', 'network', 'missing']) {
+      results.push(await gw.callTool('get_dataset', { datasetId }, { caller: `caller ${KEY}`, requestId: FRAGMENT }));
     }
-    const combined = await gw.callTool('get_item', { itemId: 'combined', includeHistory: true });
-    const redirected = await gw.callTool('get_item', { itemId: 'combined-redirect', includeHistory: true });
-    results.push(combined, redirected, await gw.callTool('create_item', { name: KEY }));
-    results.push(await gw.callTool(`get_item ${KEY}`, {}), await gw.callTool('get_item', { itemId: 'x', [KEY]: FRAGMENT }));
+    const found = await gw.callTool('find', { name: 'e' });
+    const history = await gw.callTool('refresh_history', { datasetId: 'echo' });
+    results.push(found, history, await gw.callTool('refresh_schedule', { datasetId: 'echo' }));
+    results.push(await gw.callTool('query', { datasetId: 'echo', query: `EVALUATE ROW("k", "${KEY}")` }));
+    results.push(await gw.callTool('model_columns', { datasetId: 'echo' }));
+    results.push(await gw.callTool('summarize', { datasetId: 'echo', measures: [KEY.slice(0, 100)] }));
+    results.push(await gw.callTool('list_workspaces', {}), await gw.callTool('list_reports', {}), await gw.callTool('list_datasets', {}));
+    results.push(await gw.callTool('refresh_dataset', { datasetId: 'echo' }), await gw.callTool('refresh_dataset', { datasetId: KEY }));
+    results.push(await gw.callTool(`get_dataset ${KEY}`, {}), await gw.callTool('get_dataset', { datasetId: 'x', [KEY]: FRAGMENT }));
 
     expect(results[0]?.isError).toBeUndefined();
-    expect(combined.structuredContent).toMatchObject({ history: { error: 'Example API request failed with HTTP 401' } });
-    expect(redirected.structuredContent).toMatchObject({ history: { error: 'Example API request failed.' } });
+    // The workspace that refused is counted, never quoted.
+    expect(found.structuredContent).toMatchObject({ workspacesFailed: 1, complete: false });
+    expect((history.structuredContent as { refreshes: Array<{ failed: boolean }> }).refreshes[0]?.failed).toBe(true);
     expect(records.length).toBeGreaterThan(10);
     expect(leaks(results)).toEqual([]);
     expect(leaks(records)).toEqual([]);
@@ -112,12 +130,12 @@ describe('no piece of the key leaves an instance', () => {
 
   it('holds for errors about the environment, with or without an instance', async () => {
     const answers: unknown[] = [];
-    for (const name of ['EXAMPLE_ENABLE_WRITES', 'EXAMPLE_DISABLED_TOOLS', 'EXAMPLE_TIMEOUT_MS', 'EXAMPLE_MAX_CONCURRENCY', 'EXAMPLE_MAX_RESPONSE_BYTES']) {
+    for (const name of ['POWERBI_ENABLE_WRITES', 'POWERBI_DISABLED_TOOLS', 'POWERBI_TIMEOUT_MS', 'POWERBI_MAX_CONCURRENCY', 'POWERBI_MAX_RESPONSE_BYTES']) {
       process.env[name] = KEY;
       try {
         // Without a host policy the environment applies: the bad value fails at creation or at the call.
-        const gw = createExampleGateway({ apiKey: KEY, baseUrl: BASE, fetchImpl: upstream });
-        answers.push(await gw.callTool('create_item', { name: 'x' }));
+        const gw = createPowerbiGateway({ accessToken: KEY, baseUrl: BASE, fetchImpl: upstream });
+        answers.push(await gw.callTool('refresh_dataset', { datasetId: 'x' }));
       } catch (error) {
         answers.push((error as Error).message);
       }
@@ -142,8 +160,8 @@ describe('redactDeep', () => {
 
 describe('the data in the text block', () => {
   it('carries the redacted structured content as compact JSON after the summary', async () => {
-    const gw = createExampleGateway({ apiKey: KEY, baseUrl: BASE, fetchImpl: upstream, maxAttempts: 1 });
-    const result = await gw.callTool('get_item', { itemId: 'echo' });
+    const gw = createPowerbiGateway({ accessToken: KEY, baseUrl: BASE, fetchImpl: upstream, maxAttempts: 1 });
+    const result = await gw.callTool('get_dataset', { datasetId: 'echo' });
     expect(result.isError).toBeUndefined();
     expect(result.content).toHaveLength(1);
     const [summary, data, ...rest] = result.content[0]!.text.split('\n\n');
@@ -157,16 +175,16 @@ describe('the data in the text block', () => {
   });
 
   it('gives a client that reads only the text the data', async () => {
-    const { gw } = gateway({ [`GET ${BASE}/items/7`]: { body: { id: '7', name: 'Testvare Blå' } } });
-    const result = await gw.callTool('get_item', { itemId: '7' });
+    const { gw } = gateway({ [`GET ${BASE}/datasets/7`]: { body: { id: '7', name: 'Testvare Blå' } } });
+    const result = await gw.callTool('get_dataset', { datasetId: '7' });
     expect(result.isError, result.content[0]?.text).toBeUndefined();
     expect(result.content[0]!.text).toContain('"name":"Testvare Blå"');
     expect(result.content[0]!.text.endsWith(JSON.stringify(result.structuredContent))).toBe(true);
   });
 
   it('leaves error results with their text only', async () => {
-    const gw = createExampleGateway({ apiKey: KEY, baseUrl: BASE, fetchImpl: upstream, maxAttempts: 1 });
-    const result = await gw.callTool('get_item', { itemId: 'error' });
+    const gw = createPowerbiGateway({ accessToken: KEY, baseUrl: BASE, fetchImpl: upstream, maxAttempts: 1 });
+    const result = await gw.callTool('get_dataset', { datasetId: 'error' });
     expect(result.isError).toBe(true);
     expect(result.structuredContent).toBeUndefined();
     expect(result.content[0]!.text).not.toContain('\n\n{');
