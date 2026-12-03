@@ -87,7 +87,7 @@ export interface ToolDefinition<S extends z.ZodRawShape = z.ZodRawShape> {
   inputSchema: z.ZodObject;
   /**
    * The fixed form of the tool's answer (MCP outputSchema), when it has one: the handler maps the vendor's response
-   * into exactly this shape (src/powerbi/invoices.ts has the conventions for amounts and dates). Declared on the MCP
+   * into exactly this shape (src/powerbi/resources.ts and src/powerbi/dax.ts are the examples). Declared on the MCP
    * server's tool and in the gateway catalog; an answer that does not fit is never refused, it goes on as text only
    * (mcpToolResult). Leave it out for a tool that passes the vendor's data on as it is.
    */

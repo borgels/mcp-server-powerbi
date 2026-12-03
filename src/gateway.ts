@@ -52,6 +52,22 @@ import {
 export type { AuditSink, InstancePolicy } from './powerbi/policy.js';
 export { ACT_AS_REFUSALS, ACT_AS_TEXTS } from './act-as.js';
 export { MAX_BATCH_ITEMS } from './batch.js';
+export { QUERY_NOT_ACCEPTED } from './powerbi/dax.js';
+
+/**
+ * The delegated permissions on the Power BI Service (resource https://analysis.windows.net/powerbi/api) the tools
+ * need, for a host's app in Entra: reading workspaces, reports and models, DAX queries (Dataset.Read.All) and starting a
+ * refresh (Dataset.ReadWrite.All). A host adds sign-in and offline_access itself.
+ */
+export const POWERBI_DELEGATED_PERMISSIONS: readonly string[] = Object.freeze([
+  'Workspace.Read.All',
+  'Report.Read.All',
+  'Dataset.Read.All',
+  'Dataset.ReadWrite.All',
+]);
+
+/** The resource the access token is for. */
+export const POWERBI_RESOURCE = 'https://analysis.windows.net/powerbi/api';
 export type { BatchItemOutcome as GatewayBatchItemOutcome, BatchOutcome as GatewayBatchOutcome, BatchStatus as GatewayBatchStatus } from './batch.js';
 
 /**

@@ -1,6 +1,6 @@
 {
   "name": "mcp-server-powerbi",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "mcpName": "io.github.borgels/mcp-server-powerbi",
   "description": "Unofficial MCP server for Microsoft Power BI: workspaces, reports, semantic models, DAX queries and dataset refreshes.",
   "type": "module",
