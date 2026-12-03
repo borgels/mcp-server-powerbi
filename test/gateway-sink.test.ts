@@ -1,12 +1,15 @@
 // The sink check (README, "Threat model"): nothing that leaves a gateway holds a piece of 6 characters of the key.
 // Every output is checked in its final form; the round-7 counterexamples and keys spliced from real outputs.
 import { describe, expect, it } from 'vitest';
-import { createExampleGateway } from '../src/gateway.js';
+import { createPowerbiGateway } from '../src/gateway.js';
 import { visibleTexts } from '../src/key-admission.js';
 import { BASE } from './helpers.js';
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+
+/** A value that holds a piece of the tool list (the catalog's riskLevel field). */
+const TOOL_LIST_PIECE = ['riskLevel', 'Qz7pX2vK9mWb'].join('');
 
 /** A vendor-like value that our texts do not share. */
 const PLAIN = 'Zq7pX2vK9mWb4TnR8yLc3HdJ6fGs1QeU';
@@ -23,20 +26,22 @@ function leaked(key: string, outputs: unknown[]): string[] {
   return pieces(key).filter(piece => texts.some(text => text.includes(piece)));
 }
 
-const upstream: typeof fetch = async input => {
+const upstream: typeof fetch = async (input, init) => {
   const path = (String(input).split('?')[0] ?? '').slice(BASE.length);
-  if (path === '/items/i1') return json({ id: 'i1', name: 'Item one', status: 'open', riskLevel: 'low' });
-  if (path === '/items') return json({ id: 'i2', name: 'n' }, 201);
+  if (path === '/datasets/i1') return json({ id: 'i1', name: 'Model one', configuredBy: 'owner', isRefreshable: true });
+  if (init?.method === 'POST' && path === '/datasets/n/refreshes') {
+    return new Response(null, { status: 202, headers: { requestid: '5d2c6a8e-1b3f-4c5d-9e7f-0a1b2c3d4e5f' } });
+  }
   return json({ message: 'no stub' }, 404);
 };
 
 /** Every output of a normal session with this key, or the refusal when the key is not admitted. */
-async function outputs(apiKey: string): Promise<{ refused?: string; outputs: unknown[] }> {
+async function outputs(accessToken: string): Promise<{ refused?: string; outputs: unknown[] }> {
   const records: unknown[] = [];
-  let gw: ReturnType<typeof createExampleGateway>;
+  let gw: ReturnType<typeof createPowerbiGateway>;
   try {
-    gw = createExampleGateway({
-      apiKey,
+    gw = createPowerbiGateway({
+      accessToken,
       baseUrl: BASE,
       fetchImpl: upstream,
       maxAttempts: 1,
@@ -46,11 +51,11 @@ async function outputs(apiKey: string): Promise<{ refused?: string; outputs: unk
     return { refused: (error as Error).message, outputs: [(error as Error).message, (error as Error).name] };
   }
   const results = [
-    await gw.callTool('get_item', { itemId: 'i1' }, { caller: 'person-1', requestId: 'r1' }),
-    await gw.callTool('create_item', { name: 'n' }, { caller: 'person-1', requestId: 'r2' }),
-    await gw.callTool('get_item', { itemId: 'missing' }),
+    await gw.callTool('get_dataset', { datasetId: 'i1' }, { caller: 'person-1', requestId: 'r1' }),
+    await gw.callTool('refresh_dataset', { datasetId: 'n' }, { caller: 'person-1', requestId: 'r2' }),
+    await gw.callTool('get_dataset', { datasetId: 'missing' }),
     await gw.callTool('no_such_tool', {}),
-    await gw.callTool('get_item', { unknown: 1 }),
+    await gw.callTool('get_dataset', { unknown: 1 }),
   ];
   return { outputs: [gw.tools, ...results, ...records] };
 }
@@ -73,12 +78,12 @@ describe('the sink check', () => {
 
   it('refuses a key that is not printable ASCII before anything is built from it', () => {
     for (const apiKey of ['URI malformedQz7pX2vK9mWb\uD800', 'Zq7pX2vK9mWb4TnRé', 'Zq7pX2 vK9mWb4TnR8y']) {
-      expect(() => createExampleGateway({ apiKey, baseUrl: BASE }), apiKey).toThrow(/key was refused/);
+      expect(() => createPowerbiGateway({ accessToken: apiKey, baseUrl: BASE }), apiKey).toThrow(/key was refused/);
     }
   });
 
   it('refuses a key that shares a piece with the tool list', () => {
-    expect(() => createExampleGateway({ apiKey: 'riskLevelQz7pX2vK9mWb', baseUrl: BASE })).toThrow(/key was refused/);
+    expect(() => createPowerbiGateway({ accessToken: TOOL_LIST_PIECE, baseUrl: BASE })).toThrow(/key was refused/);
   });
 
   it('holds for keys spliced from the outputs of a normal session', async () => {
@@ -106,24 +111,6 @@ describe('the sink check', () => {
   });
 });
 
-describe('failure texts', () => {
-  it('replaces texts in failure lists of a successful answer, for reads and writes', async () => {
-    const gw = createExampleGateway({
-      apiKey: PLAIN,
-      baseUrl: BASE,
-      maxAttempts: 1,
-      policy: { enableWrites: true },
-      fetchImpl: async () => json({ data: { failures: ['Vendor diagnostic'], errors: ['Vendor diagnostic'] } }),
-    });
-    for (const result of [await gw.callTool('get_item', { itemId: 'x' }), await gw.callTool('create_item', { name: 'n' })]) {
-      expect(JSON.stringify(result)).not.toContain('Vendor');
-      expect(result.structuredContent).toMatchObject({
-        data: { failures: [{ message: 'Example API request failed.' }], errors: [{ message: 'Example API request failed.' }] },
-      });
-    }
-  });
-});
-
 describe('round 8', () => {
   it('throws construction errors in final form: no frames or paths in the stack, no cause', () => {
     for (const [apiKey, baseUrl] of [
@@ -134,7 +121,7 @@ describe('round 8', () => {
     ] as const) {
       let caught: Error | undefined;
       try {
-        createExampleGateway({ apiKey, baseUrl });
+        createPowerbiGateway({ accessToken: apiKey, baseUrl });
       } catch (error) {
         caught = error as Error;
       }
@@ -147,25 +134,6 @@ describe('round 8', () => {
     }
   });
 
-  it('reduces every element of a failure list, whatever its fields, also below a wrapper', async () => {
-    for (const body of [
-      { data: { failures: [{ reason: 'Vendor diagnostic' }], errors: [{ code: 'Vendor diagnostic' }] } },
-      { failures: [{ code: 'Vendor diagnostic' }] },
-    ]) {
-      const gw = createExampleGateway({
-        apiKey: PLAIN,
-        baseUrl: BASE,
-        maxAttempts: 1,
-        policy: { enableWrites: true },
-        fetchImpl: async () => json(body),
-      });
-      for (const result of [await gw.callTool('get_item', { itemId: 'x' }), await gw.callTool('create_item', { name: 'n' })]) {
-        expect(JSON.stringify(result)).not.toContain('Vendor');
-        expect(JSON.stringify(result.structuredContent)).toContain('"message":"Example API request failed."');
-      }
-    }
-  });
-
   it('quotes no configured address in network, timeout or redirect errors', async () => {
     const ADDRESS = 'https://api.vendor-name.invalid/v1';
     for (const fetchImpl of [
@@ -174,8 +142,8 @@ describe('round 8', () => {
       },
       async () => new Response(null, { status: 302, headers: { location: 'https://elsewhere.invalid/' } }),
     ] as Array<typeof fetch>) {
-      const gw = createExampleGateway({ apiKey: PLAIN, baseUrl: ADDRESS, allowCustomBaseUrl: true, maxAttempts: 1, fetchImpl });
-      const result = await gw.callTool('get_item', { itemId: 'x' });
+      const gw = createPowerbiGateway({ accessToken: PLAIN, baseUrl: ADDRESS, allowCustomBaseUrl: true, maxAttempts: 1, fetchImpl });
+      const result = await gw.callTool('get_dataset', { datasetId: 'x' });
       expect(result.isError).toBe(true);
       expect(JSON.stringify(result)).not.toContain('vendor-name');
     }

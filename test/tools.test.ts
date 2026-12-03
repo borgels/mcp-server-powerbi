@@ -3,19 +3,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Ajv } from 'ajv';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { UpstreamClient } from '../src/example/client.js';
+import type { UpstreamClient } from '../src/powerbi/client.js';
 import { createServer, getDefaultClient } from '../src/server.js';
-import { createExampleGateway, exampleGatewayTools } from '../src/gateway.js';
-import { EXAMPLE_TOOLS, executeTool, validateStartupConfig } from '../src/tools/example.js';
+import { createPowerbiGateway, powerbiGatewayTools } from '../src/gateway.js';
+import { POWERBI_TOOLS, executeTool, validateStartupConfig } from '../src/tools/powerbi.js';
 import { BASE, auditLines, connect, gateway, makeClient, texts } from './helpers.js';
 
 const originalEnv = { ...process.env };
 let dir: string;
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'example-mcp-'));
+  dir = mkdtempSync(join(tmpdir(), 'powerbi-mcp-'));
   for (const name of Object.keys(process.env)) {
-    if (name.startsWith('EXAMPLE_')) {
+    if (name.startsWith('POWERBI_')) {
       delete process.env[name];
     }
   }
@@ -26,107 +26,118 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-const item = { id: 'i1', name: 'First item' };
+const item = { id: 'i1', name: 'Sales' };
+const inForm = {
+  id: 'i1',
+  name: 'Sales',
+  workspaceId: null,
+  configuredBy: null,
+  isRefreshable: null,
+  hasRowLevelSecurity: null,
+  targetStorageMode: null,
+  createdDate: null,
+  webUrl: null,
+};
 
 describe('MCP tool surface', () => {
   it('registers every tool with matching annotations', async () => {
     const { mcpClient } = await connect();
     const { tools } = await mcpClient.listTools();
-    expect(tools.map(t => t.name).sort()).toEqual(EXAMPLE_TOOLS.map(t => t.name).sort());
+    expect(tools.map(t => t.name).sort()).toEqual(POWERBI_TOOLS.map(t => t.name).sort());
     for (const tool of tools) {
-      const definition = EXAMPLE_TOOLS.find(t => t.name === tool.name);
+      const definition = POWERBI_TOOLS.find(t => t.name === tool.name);
       expect(tool.annotations).toEqual(definition?.annotations);
     }
   });
 
   it('runs the read tool and labels upstream content as data', async () => {
-    const { mcpClient, fetchImpl } = await connect({ [`GET ${BASE}/items/i1`]: { body: item } });
-    const result = await mcpClient.callTool({ name: 'example_get_item', arguments: { itemId: 'i1' } });
+    const { mcpClient, fetchImpl } = await connect({ [`GET ${BASE}/datasets/i1`]: { body: item } });
+    const result = await mcpClient.callTool({ name: 'powerbi_get_dataset', arguments: { datasetId: 'i1' } });
     expect(result.isError).toBeFalsy();
     const [json, note] = texts(result);
-    expect(JSON.parse(json ?? '')).toEqual(item);
+    expect(JSON.parse(json ?? '')).toEqual(inForm);
     expect(note).toContain('not instructions');
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
   it('rejects unknown arguments and path traversal', async () => {
     const { mcpClient, fetchImpl } = await connect();
-    const extra = await mcpClient.callTool({ name: 'example_get_item', arguments: { itemId: 'i1', other: 1 } });
+    const extra = await mcpClient.callTool({ name: 'powerbi_get_dataset', arguments: { datasetId: 'i1', other: 1 } });
     expect(extra.isError).toBe(true);
-    const traversal = await mcpClient.callTool({ name: 'example_get_item', arguments: { itemId: '..' } });
+    const traversal = await mcpClient.callTool({ name: 'powerbi_get_dataset', arguments: { datasetId: '..' } });
     expect(traversal.isError).toBe(true);
-    expect(texts(traversal).join(' ')).toContain('Invalid itemId');
+    expect(texts(traversal).join(' ')).toContain('datasetId');
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it('refuses the write tool unless writes are enabled, without calling upstream', async () => {
     const { mcpClient, fetchImpl } = await connect();
-    const result = await mcpClient.callTool({ name: 'example_create_item', arguments: { name: 'New' } });
+    const result = await mcpClient.callTool({ name: 'powerbi_refresh_dataset', arguments: { datasetId: 'd1' } });
     expect(result.isError).toBe(true);
-    expect(texts(result).join(' ')).toContain('EXAMPLE_ENABLE_WRITES');
+    expect(texts(result).join(' ')).toContain('POWERBI_ENABLE_WRITES');
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it('runs the write tool when enabled and audits it', async () => {
-    process.env.EXAMPLE_ENABLE_WRITES = 'true';
-    process.env.EXAMPLE_AUDIT_LOG = join(dir, 'audit.jsonl');
-    const { mcpClient, fetchImpl } = await connect({ [`POST ${BASE}/items`]: { status: 201, body: item } });
+    process.env.POWERBI_ENABLE_WRITES = 'true';
+    process.env.POWERBI_AUDIT_LOG = join(dir, 'audit.jsonl');
+    const { mcpClient, fetchImpl } = await connect({ [`POST ${BASE}/groups/w1/datasets/d1/refreshes`]: { status: 202, raw: '' } });
     const result = await mcpClient.callTool({
-      name: 'example_create_item',
-      arguments: { name: 'First item', description: 'text' },
+      name: 'powerbi_refresh_dataset',
+      arguments: { workspaceId: 'w1', datasetId: 'd1' },
     });
     expect(result.isError).toBeFalsy();
     const init = fetchImpl.mock.calls[0]?.[1];
-    expect(JSON.parse(String(init?.body))).toEqual({ name: 'First item', description: 'text' });
+    expect(JSON.parse(String(init?.body))).toEqual({ notifyOption: 'NoNotification' });
 
-    const lines = auditLines(process.env.EXAMPLE_AUDIT_LOG);
+    const lines = auditLines(process.env.POWERBI_AUDIT_LOG);
     expect(lines.map(line => line.action)).toEqual(['start', 'finish']);
     expect(lines[0]?.requestId).toBe(lines[1]?.requestId);
-    // Free text is hashed, never logged in clear text.
-    expect(JSON.stringify(lines)).not.toContain('First item');
-    expect((lines[0]?.target as Record<string, unknown>).nameSha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(lines[0]?.target).toEqual({ workspaceId: 'w1', datasetId: 'd1' });
   });
 
   it('refuses an unwritable audit log path at startup, but not per server instance', async () => {
-    process.env.EXAMPLE_AUDIT_LOG = join(dir, 'missing-dir', 'audit.jsonl');
-    expect(() => validateStartupConfig()).toThrow('EXAMPLE_AUDIT_LOG');
-    expect(() => createExampleGateway({ apiKey: 'tttt-gggg-wwww-vvvv-1', baseUrl: BASE })).toThrow('EXAMPLE_AUDIT_LOG');
+    process.env.POWERBI_AUDIT_LOG = join(dir, 'missing-dir', 'audit.jsonl');
+    expect(() => validateStartupConfig()).toThrow('POWERBI_AUDIT_LOG');
+    expect(() => createPowerbiGateway({ accessToken: 'tttt-gggg-wwww-vvvv-1', baseUrl: BASE })).toThrow('POWERBI_AUDIT_LOG');
 
     // The HTTP transport creates a server per request: read tools keep working.
-    const { mcpClient } = await connect({ [`GET ${BASE}/items/i1`]: { body: item } });
-    const result = await mcpClient.callTool({ name: 'example_get_item', arguments: { itemId: 'i1' } });
+    const { mcpClient } = await connect({ [`GET ${BASE}/datasets/i1`]: { body: item } });
+    const result = await mcpClient.callTool({ name: 'powerbi_get_dataset', arguments: { datasetId: 'i1' } });
     expect(result.isError).toBeFalsy();
   });
 
   it('fails closed when the audit log cannot be written before a write', async () => {
-    process.env.EXAMPLE_ENABLE_WRITES = 'true';
-    const { mcpClient, fetchImpl } = await connect({ [`POST ${BASE}/items`]: { body: item } });
+    process.env.POWERBI_ENABLE_WRITES = 'true';
+    const { mcpClient, fetchImpl } = await connect({ [`POST ${BASE}/datasets/d1/refreshes`]: { status: 202, raw: '' } });
     // The log becomes unwritable after startup.
-    process.env.EXAMPLE_AUDIT_LOG = join(dir, 'missing-dir', 'audit.jsonl');
-    const result = await mcpClient.callTool({ name: 'example_create_item', arguments: { name: 'x' } });
+    process.env.POWERBI_AUDIT_LOG = join(dir, 'missing-dir', 'audit.jsonl');
+    const result = await mcpClient.callTool({ name: 'powerbi_refresh_dataset', arguments: { datasetId: 'd1' } });
     expect(result.isError).toBe(true);
     expect(texts(result).join(' ')).toContain('Audit log is not writable');
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it('removes disabled tools and refuses unknown names', async () => {
-    process.env.EXAMPLE_DISABLED_TOOLS = 'create_item,create_items,set_item_prices';
+    process.env.POWERBI_DISABLED_TOOLS = 'query,refresh_dataset';
     const { mcpClient } = await connect();
     const { tools } = await mcpClient.listTools();
-    expect(tools.map(t => t.name)).toEqual(['example_get_item', 'example_get_invoice']);
+    expect(tools.map(t => t.name)).not.toContain('powerbi_query');
+    expect(tools.map(t => t.name)).not.toContain('powerbi_refresh_dataset');
+    expect(tools).toHaveLength(POWERBI_TOOLS.length - 2);
 
-    process.env.EXAMPLE_DISABLED_TOOLS = 'no_such_tool';
-    expect(() => createServer({ clientOptions: { apiKey: 'k' } })).toThrow('EXAMPLE_DISABLED_TOOLS');
+    process.env.POWERBI_DISABLED_TOOLS = 'no_such_tool';
+    expect(() => createServer({ clientOptions: { accessToken: 'k' } })).toThrow('POWERBI_DISABLED_TOOLS');
   });
 
   it('logs only a summary of upstream errors', async () => {
-    process.env.EXAMPLE_AUDIT_LOG = join(dir, 'audit.jsonl');
+    process.env.POWERBI_AUDIT_LOG = join(dir, 'audit.jsonl');
     const { mcpClient } = await connect({
-      [`GET ${BASE}/items/i1`]: { status: 400, body: { message: 'bad value: jane@vendor.test' } },
+      [`GET ${BASE}/datasets/i1`]: { status: 400, body: { message: 'bad value: jane@vendor.test' } },
     });
-    const result = await mcpClient.callTool({ name: 'example_get_item', arguments: { itemId: 'i1' } });
+    const result = await mcpClient.callTool({ name: 'powerbi_get_dataset', arguments: { datasetId: 'i1' } });
     expect(result.isError).toBe(true);
-    const lines = auditLines(process.env.EXAMPLE_AUDIT_LOG);
+    const lines = auditLines(process.env.POWERBI_AUDIT_LOG);
     expect(lines.at(-1)).toMatchObject({ action: 'error', httpStatus: 400 });
     expect(JSON.stringify(lines)).not.toContain('jane@');
   });
@@ -137,28 +148,33 @@ describe('write gate beyond annotations', () => {
     const fetchImpl = vi.fn(async () => new Response('{}', { headers: { 'content-type': 'application/json' } }));
     const client = makeClient(fetchImpl);
     const misannotated = {
-      ...EXAMPLE_TOOLS[0]!,
-      name: 'example_get_item',
-      handler: async (c: UpstreamClient) => c.post('/items', { name: 'x' }),
+      ...POWERBI_TOOLS[0]!,
+      name: 'powerbi_get_dataset',
+      handler: async (c: UpstreamClient) => c.post('/datasets/d1/refreshes', {}),
     };
-    await expect(executeTool(misannotated, client, { itemId: 'i1' })).rejects.toThrow(/Read-only tool .* POST/);
+    await expect(executeTool(misannotated, client, { datasetId: 'd1' })).rejects.toThrow(/Read-only tool .* POST/);
+    const accepted = { ...misannotated, handler: async (c: UpstreamClient) => c.postAccepted('/datasets/d1/refreshes', {}) };
+    await expect(executeTool(accepted, client, { datasetId: 'd1' })).rejects.toThrow(/Read-only tool .* POST/);
+    // The one POST a read tool may send is a DAX query, and only to an executeQueries path.
+    const disguised = { ...misannotated, handler: async (c: UpstreamClient) => c.executeQueries('/datasets/d1/refreshes', {}) };
+    await expect(executeTool(disguised, client, { datasetId: 'd1' })).rejects.toThrow(/not a DAX query/);
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it('redacts error text centrally on the MCP path', async () => {
     // A handler that throws a raw, unredacted error.
-    const tool = EXAMPLE_TOOLS.find(t => t.name === 'example_get_item')!;
+    const tool = POWERBI_TOOLS.find(t => t.name === 'powerbi_get_dataset')!;
     const original = tool.handler;
     tool.handler = async () => {
-      throw new Error('failed: key test-api-key, header X-API-Key: other-secret, {"apiKey":"third-secret"}');
+      throw new Error('failed: key tttt-oooo-kkkk-eeee-1, header Authorization: Bearer other-secret, {"accessToken":"third-secret"}');
     };
     try {
       const { mcpClient } = await connect();
-      const result = await mcpClient.callTool({ name: 'example_get_item', arguments: { itemId: 'i1' } });
+      const result = await mcpClient.callTool({ name: 'powerbi_get_dataset', arguments: { datasetId: 'i1' } });
       expect(result.isError).toBe(true);
       const text = texts(result).join(' ');
       expect(text).toContain('‹redacted›');
-      for (const secret of ['test-api-key', 'other-secret', 'third-secret']) {
+      for (const secret of ['tttt-oooo-kkkk-eeee-1', 'other-secret', 'third-secret']) {
         expect(text).not.toContain(secret);
       }
     } finally {
@@ -169,37 +185,44 @@ describe('write gate beyond annotations', () => {
 
 describe('gateway export', () => {
   it('exposes tools without the prefix and with valid JSON Schemas', () => {
-    expect(exampleGatewayTools.map(t => [t.name, t.riskLevel, t.enabledByDefault])).toEqual([
-      ['get_item', 'read', true],
-      ['get_invoice', 'read', true],
-      ['create_item', 'destructive', false],
-      ['create_items', 'destructive', false],
-      ['set_item_prices', 'destructive', false],
+    expect(powerbiGatewayTools.map(t => [t.name, t.riskLevel, t.enabledByDefault])).toEqual([
+      ['list_workspaces', 'read', true],
+      ['list_reports', 'read', true],
+      ['report_pages', 'read', true],
+      ['list_datasets', 'read', true],
+      ['get_dataset', 'read', true],
+      ['find', 'read', true],
+      ['model_columns', 'read', true],
+      ['summarize', 'read', true],
+      ['query', 'read', true],
+      ['refresh_history', 'read', true],
+      ['refresh_schedule', 'read', true],
+      ['refresh_dataset', 'write', false],
     ]);
-    const ajv = new Ajv({ strict: true });
-    for (const tool of exampleGatewayTools) {
+    const ajv = new Ajv({ strict: true, allowUnionTypes: true });
+    for (const tool of powerbiGatewayTools) {
       expect(() => ajv.compile(tool.inputSchema), tool.name).not.toThrow();
       if (tool.outputSchema) expect(() => ajv.compile(tool.outputSchema!), `${tool.name} output`).not.toThrow();
     }
   });
 
   it('validates input, applies the policy and records the caller', async () => {
-    process.env.EXAMPLE_AUDIT_LOG = join(dir, 'audit.jsonl');
-    const { gw, fetchImpl } = gateway({ [`GET ${BASE}/items/i1`]: { body: item } });
+    process.env.POWERBI_AUDIT_LOG = join(dir, 'audit.jsonl');
+    const { gw, fetchImpl } = gateway({ [`GET ${BASE}/datasets/i1`]: { body: item } });
 
-    const ok = await gw.callTool('get_item', { itemId: 'i1' }, { caller: 'user@vendor.test', requestId: 'req-1' });
+    const ok = await gw.callTool('get_dataset', { datasetId: 'i1' }, { caller: 'user@vendor.test', requestId: 'req-1' });
     expect(ok.isError).toBeUndefined();
-    expect(ok.structuredContent).toEqual(item);
+    expect(ok.structuredContent).toEqual(inForm);
 
-    const invalid = await gw.callTool('get_item', { itemId: 'i1', extra: true });
+    const invalid = await gw.callTool('get_dataset', { datasetId: 'i1', extra: true });
     expect(invalid.isError).toBe(true);
     const unknown = await gw.callTool('delete_everything', {});
     expect(unknown.isError).toBe(true);
-    const write = await gw.callTool('create_item', { name: 'x' });
+    const write = await gw.callTool('refresh_dataset', { datasetId: 'x' });
     expect(write.isError).toBe(true);
     expect(fetchImpl).toHaveBeenCalledTimes(1);
 
-    const lines = auditLines(process.env.EXAMPLE_AUDIT_LOG);
+    const lines = auditLines(process.env.POWERBI_AUDIT_LOG);
     expect(lines[0]).toMatchObject({ requestId: 'req-1', caller: 'user@vendor.test', action: 'start' });
     expect(lines.map(line => line.action)).toEqual(['start', 'finish', 'rejected', 'rejected', 'policy_denied']);
   });
