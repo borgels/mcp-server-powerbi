@@ -101,9 +101,15 @@ describe('periods', () => {
 
   it('finds the comparison range', () => {
     expect(comparisonRange('2026-01-01', '2026-06-30', 'previous_year', 'month')).toMatchObject({ from: '2025-01-01', to: '2025-06-30' });
-    expect(comparisonRange('2026-01-01', '2026-06-30', 'previous_period', 'month')).toMatchObject({ from: '2025-07-01', to: '2025-12-30' });
+    // The previous period ends on the last day of its month or quarter.
+    expect(comparisonRange('2026-01-01', '2026-06-30', 'previous_period', 'month')).toMatchObject({ from: '2025-07-01', to: '2025-12-31' });
+    expect(comparisonRange('2026-04-01', '2026-04-30', 'previous_period', 'month')).toMatchObject({ from: '2026-03-01', to: '2026-03-31' });
+    expect(comparisonRange('2026-04-01', '2026-06-30', 'previous_period', 'quarter')).toMatchObject({ from: '2026-01-01', to: '2026-03-31' });
+    expect(comparisonRange('2026-03-01', '2026-03-31', 'previous_period', 'month')).toMatchObject({ from: '2026-02-01', to: '2026-02-28' });
     expect(comparisonRange('2026-03-01', '2026-03-10', 'previous_period')).toMatchObject({ from: '2026-02-19', to: '2026-02-28' });
     expect(comparisonRange('2028-02-29', '2028-03-31', 'previous_year')).toMatchObject({ from: '2027-02-28', to: '2027-03-31' });
+    expect(comparisonRange('2028-01-01', '2028-02-28', 'previous_year', 'month')).toMatchObject({ from: '2027-01-01', to: '2027-02-28' });
+    expect(comparisonRange('2027-02-01', '2027-02-28', 'previous_year', 'month')).toMatchObject({ from: '2026-02-01', to: '2026-02-28' });
   });
 });
 
@@ -208,7 +214,7 @@ describe('powerbi_chart_data', () => {
       ['Other', 5, 4, 1, 0.25],
     ]);
     expect(answer.topN).toEqual({ n: 2, otherRow: true });
-    expect(answer.compare).toEqual({ kind: 'previous_year', from: '2025-01-01', to: '2025-12-31' });
+    expect(answer.compare).toEqual({ kind: 'previous_year', from: '2025-01-01', to: '2025-12-31', complete: true });
   });
 
   it('returns a hierarchy with a level per row and one measure against another', async () => {
@@ -257,5 +263,101 @@ describe('powerbi_chart_data', () => {
       expect((await gw.callTool('chart_data', { datasetId: D, ...input })).isError, JSON.stringify(input)).toBe(true);
     }
     expect(queries).toEqual([]);
+  });
+});
+
+describe('review fixes', () => {
+  const date = { table: 'Date', column: 'Date' };
+
+  it('compares 28 and 29 February with 28 February a year earlier, day by day', async () => {
+    const { gw, queries } = gatewayAnswering([
+      [dax => dax.includes('DATE(2027, 2, 27)'), [
+        { '[__start]': '2027-02-27T00:00:00', '[__end]': '2027-02-28T00:00:00', '[__v1]': 1 },
+        { '[__start]': '2027-02-28T00:00:00', '[__end]': '2027-03-01T00:00:00', '[__v1]': 2 },
+        { '[__start]': '2027-03-01T00:00:00', '[__end]': '2027-03-02T00:00:00', '[__v1]': 3 },
+      ]],
+      [() => true, [
+        { '[__start]': '2028-02-27T00:00:00', '[__end]': '2028-02-28T00:00:00', '[__v1]': 10 },
+        { '[__start]': '2028-02-28T00:00:00', '[__end]': '2028-02-29T00:00:00', '[__v1]': 20 },
+        { '[__start]': '2028-02-29T00:00:00', '[__end]': '2028-03-01T00:00:00', '[__v1]': 30 },
+        { '[__start]': '2028-03-01T00:00:00', '[__end]': '2028-03-02T00:00:00', '[__v1]': 40 },
+      ]],
+    ]);
+    const answer = await chart(gw, {
+      measures: ['Sales'],
+      time: { column: date, from: '2028-02-27', to: '2028-03-01', grain: 'day' },
+      compare: 'previous_year',
+    });
+    expect(answer.rows.map(row => [row[0], row[2]])).toEqual([
+      ['2028-02-27', 1],
+      ['2028-02-28', 2],
+      ['2028-02-29', 2],
+      ['2028-03-01', 3],
+    ]);
+    // 28 February 2027 is one period in the query, not two.
+    expect(queries[1]!.match(/DATE\(2027, 2, 28\), "__end"/g)).toHaveLength(1);
+    expect(answer.compare).toEqual({ kind: 'previous_year', from: '2027-02-27', to: '2027-03-01', complete: true });
+  });
+
+  it('does not fill periods when Power BI cut the answer short, and says it is incomplete', async () => {
+    const many = Array.from({ length: 10_001 }, (_, n) => ({ '[__start]': '2026-01-01T00:00:00', 'P[Name]': `p${n}`, '[__v1]': n }));
+    const { gw } = gatewayAnswering([[() => true, many]]);
+    const answer = await chart(gw, {
+      measures: ['Sales'],
+      groupBy: [{ table: 'P', column: 'Name' }],
+      time: { column: date, from: '2026-01-01', to: '2026-02-28', grain: 'month' },
+      maxRows: 10,
+    });
+    expect(answer.incomplete).toBe(true);
+    expect(answer.truncated).toBe(true);
+    expect((answer.time as { gapsFilled: boolean }).gapsFilled).toBe(false);
+    // Only rows Power BI returned: no February row was invented.
+    expect(answer.rows.every(row => row[0] === '2026-01-01')).toBe(true);
+    expect(answer.rows).toHaveLength(10);
+    expect((answer.notes as string[])[0]).toMatch(/^Incomplete:/);
+  });
+
+  it('does not fill periods when every member in every period would be more than the row limit', async () => {
+    const members = Array.from({ length: 2_000 }, (_, n) => ({ '[__start]': '2026-01-01T00:00:00', 'P[Name]': `p${n}`, '[__v1]': n }));
+    const { gw } = gatewayAnswering([[() => true, members]]);
+    const answer = await chart(gw, {
+      measures: ['Sales'],
+      groupBy: [{ table: 'P', column: 'Name' }],
+      time: { column: date, from: '2026-01-01', to: '2026-12-31', grain: 'month' },
+    });
+    expect(answer.incomplete).toBe(false);
+    expect((answer.time as { gapsFilled: boolean }).gapsFilled).toBe(false);
+    expect(answer.rowCount).toBe(2_000);
+    expect(answer.rows).toHaveLength(500);
+    expect((answer.notes as string[]).join(' ')).toMatch(/Empty periods are left out/);
+  });
+
+  it('writes date and decimal members of a top N as values of their own type', async () => {
+    const { gw, queries } = gatewayAnswering([
+      [dax => dax.startsWith('EVALUATE\nROW'), [{ '[__v1]': 1 }]],
+      [dax => dax.includes('TREATAS({DATE'), [{ 'D[Day]': '2025-01-02T00:00:00', '[__v1]': 1 }]],
+      [() => true, [{ 'D[Day]': '2026-01-02T00:00:00', '[__v1]': 5 }, { 'D[Day]': '2026-01-03T12:30:00', '[__v1]': 4 }]],
+    ]);
+    await chart(gw, {
+      measures: ['Sales'],
+      groupBy: [{ table: 'D', column: 'Day' }],
+      time: { column: date, from: '2026-01-01', to: '2026-12-31' },
+      topN: 2,
+      compare: 'previous_year',
+    });
+    expect(queries[1]).toContain("NOT ('D'[Day] IN {DATE(2026, 1, 2), DATE(2026, 1, 3) + TIME(12, 30, 0)})");
+    expect(queries[2]).toContain("TREATAS({DATE(2026, 1, 2), DATE(2026, 1, 3) + TIME(12, 30, 0)}, 'D'[Day])");
+
+    const decimals = gatewayAnswering([
+      [dax => dax.startsWith('EVALUATE\nROW'), [{ '[__v1]': 1 }]],
+      [() => true, [{ 'P[Price]': 0.1, '[__v1]': 5 }, { 'P[Price]': 19.95, '[__v1]': 4 }]],
+    ]);
+    await chart(decimals.gw, { measures: ['Sales'], groupBy: [{ table: 'P', column: 'Price' }], topN: 2 });
+    expect(decimals.queries[1]).toContain("NOT ('P'[Price] IN {0.1, 19.95})");
+
+    const tiny = gatewayAnswering([[() => true, [{ 'P[Price]': 1e-9, '[__v1]': 5 }]]]);
+    const refused = await tiny.gw.callTool('chart_data', { datasetId: D, measures: ['Sales'], groupBy: [{ table: 'P', column: 'Price' }], topN: 1 });
+    expect(refused.isError).toBe(true);
+    expect(refused.content[0]?.text).toContain('topN with "Other" or compare needs members');
   });
 });

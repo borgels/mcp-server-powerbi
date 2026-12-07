@@ -89,15 +89,19 @@ describe('the sink check', () => {
   it('holds for keys spliced from the outputs of a normal session', async () => {
     const base = await outputs('Zq7pX2vK9mWb4TnR8yLc3HdJ6fGs1QeU');
     expect(base.refused).toBeUndefined();
-    const texts = base.outputs.flatMap(output => visibleTexts(output)).filter(text => text.length >= 6);
+    // Windows from the answers and audit records only: the tool list is our own text, which key admission refuses,
+    // and it grows with every tool.
+    const texts = base.outputs.slice(1).flatMap(output => visibleTexts(output)).filter(text => text.length >= 6);
     let seed = 7;
     const random = (n: number) => {
       seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
       return seed % n;
     };
     const filler = (n: number) => Array.from({ length: n }, () => String.fromCharCode(0x30 + random(43))).join('');
+    // Until a fixed number of keys was admitted (the sink check is then exercised that often), within a bound.
+    const WANTED = 25;
     let admitted = 0;
-    for (let round = 0; round < 200; round += 1) {
+    for (let round = 0; round < 1_000 && admitted < WANTED; round += 1) {
       const text = texts[random(texts.length)]!;
       const start = random(text.length - 5);
       const window = text.slice(start, start + 6);
@@ -107,7 +111,7 @@ describe('the sink check', () => {
       if (refused === undefined) admitted += 1;
       expect(leaked(apiKey, seen), apiKey).toEqual([]);
     }
-    expect(admitted).toBeGreaterThan(0);
+    expect(admitted).toBe(WANTED);
   });
 });
 

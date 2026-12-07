@@ -24,6 +24,10 @@ import { datasetPath } from './resources.js';
  */
 
 export const MAX_PERIODS = 400;
+
+/** The note on an answer Power BI cut short. */
+export const INCOMPLETE_NOTE =
+  'Incomplete: Power BI returned more rows than can be read, so rows and values can be missing anywhere; a missing or null value does not mean no value. Aggregate more (a coarser grain, fewer dimensions, filters or topN).';
 const MAX_DIMENSIONS = 4;
 const ISO_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const ISO_DATETIME = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?Z?$/;
@@ -120,7 +124,10 @@ export const chartOutputShape = {
   fields: z.array(fieldSchema),
   rows: z.array(z.array(z.union([z.string(), z.number(), z.boolean(), z.null()]))).describe('One array of values per row, in the order of fields.'),
   rowCount: z.number().int().describe('Rows before maxRows.'),
-  truncated: z.boolean().describe('True when only the first maxRows rows are given.'),
+  truncated: z.boolean().describe('True when not every row is given (maxRows, or incomplete).'),
+  incomplete: z
+    .boolean()
+    .describe('True when Power BI returned more rows than can be read: rows and values can be missing anywhere, and a null does not mean no value.'),
   time: z
     .strictObject({
       field: z.string().nullable().describe('The time field, for a time series.'),
@@ -129,12 +136,18 @@ export const chartOutputShape = {
       to: z.string(),
       grain: z.enum(['day', 'week', 'month', 'quarter', 'year']).nullable(),
       periods: z.number().int().nullable(),
+      gapsFilled: z.boolean().describe('Every member has a row in every period (null: no value). False when the answer is incomplete or would be too large.'),
       partialFirst: z.boolean().describe('The first period starts after its usual start (the range starts mid-period).'),
       partialLast: z.boolean().describe('The last period ends before its usual end.'),
     })
     .nullable(),
   compare: z
-    .strictObject({ kind: z.enum(['previous_period', 'previous_year']), from: z.string(), to: z.string() })
+    .strictObject({
+      kind: z.enum(['previous_period', 'previous_year']),
+      from: z.string(),
+      to: z.string(),
+      complete: z.boolean().describe('False when Power BI cut the comparison answer short: a null comparison may then be a missing value.'),
+    })
     .nullable(),
   topN: z.strictObject({ n: z.number().int(), otherRow: z.boolean().describe('The last row is "Other": every member not in the top N.') }).nullable(),
   hierarchy: z.array(z.string()).nullable().describe('The dimension fields that form the hierarchy, outermost first; rows of every level, see the level field.'),
@@ -240,19 +253,38 @@ export function periodsOf(from: string, to: string, grain: Grain): Period[] {
   return periods;
 }
 
-/** The comparison range: the same length just before, or the same dates a year earlier. */
-export function comparisonRange(from: string, to: string, kind: CompareKind, grain?: Grain): { from: string; to: string; shift: (date: Date) => Date } {
-  let shift: (date: Date) => Date;
-  if (kind === 'previous_year') {
-    shift = grain === 'week' ? date => addDays(date, -364) : date => addMonths(date, -12);
+/**
+ * The comparison range: the same number of periods (or days) just before, or the same dates a year earlier.
+ * `start` moves a first day, `end` an exclusive end (the day after a last day). A year earlier moves each day to the
+ * same date, and 29 February to 28 February (so 28 and 29 February 2028 both compare with 28 February 2027). The
+ * previous period moves the exclusive end, so it ends on the last day of a month or quarter: April compares with
+ * 1-31 March, the first half year with 1 July-31 December.
+ */
+export function comparisonRange(
+  from: string,
+  to: string,
+  kind: CompareKind,
+  grain?: Grain,
+): { from: string; to: string; start: (date: Date) => Date; end: (date: Date) => Date } {
+  let start: (date: Date) => Date;
+  let end: (date: Date) => Date;
+  if (kind === 'previous_year' && grain === 'week') {
+    // Whole weeks: 52 weeks earlier, so a week still starts on Monday.
+    start = date => addDays(date, -364);
+    end = start;
+  } else if (kind === 'previous_year') {
+    start = date => addMonths(date, -12);
+    end = date => addDays(addMonths(addDays(date, -1), -12), 1);
   } else if (grain) {
     const count = periodsOf(from, to, grain).length;
-    shift = date => addGrains(date, grain, -count);
+    start = date => addGrains(date, grain, -count);
+    end = start;
   } else {
     const days = Math.round((parseDate(to).getTime() - parseDate(from).getTime()) / 86_400_000) + 1;
-    shift = date => addDays(date, -days);
+    start = date => addDays(date, -days);
+    end = start;
   }
-  return { from: isoDate(shift(parseDate(from))), to: isoDate(shift(parseDate(to))), shift };
+  return { from: isoDate(start(parseDate(from))), to: isoDate(addDays(end(addDays(parseDate(to), 1)), -1)), start, end };
 }
 
 function dateDax(date: Date): string {
@@ -262,6 +294,37 @@ function dateDax(date: Date): string {
 // ---- DAX ----
 
 const valueName = (index: number) => `__v${index + 1}`;
+
+/** The fixed text when a top N member cannot be written exactly in DAX. */
+export const TOP_MEMBER_NOT_EXACT =
+  'topN with "Other" or compare needs members that can be written exactly in DAX (text, whole numbers, decimals, dates). Leave out topN or compare, or group by another column.';
+
+/**
+ * A member as Power BI returned it, written back as a DAX value of the same type: a date or date-time column's
+ * value ("2026-01-01T00:00:00") as DATE(...) (+ TIME(...)), a decimal in its shortest exact form. A value that cannot
+ * be written exactly refuses the call with TOP_MEMBER_NOT_EXACT instead of matching the wrong members.
+ */
+export function memberLiteral(value: Cell, asDate: boolean): string {
+  if (value === null) return 'BLANK()';
+  if (typeof value === 'boolean') return value ? 'TRUE()' : 'FALSE()';
+  if (typeof value === 'number') {
+    const text = String(value);
+    if (!Number.isFinite(value) || /e/i.test(text)) throw new Error(TOP_MEMBER_NOT_EXACT);
+    return text;
+  }
+  if (!asDate) return stringLiteral(value);
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z?$/.exec(value);
+  if (!match) throw new Error(TOP_MEMBER_NOT_EXACT);
+  const [, y, mo, d, h, mi, se] = match.map(Number) as number[];
+  const date = `DATE(${y}, ${mo}, ${d})`;
+  return h === 0 && mi === 0 && se === 0 ? date : `${date} + TIME(${h}, ${mi}, ${se})`;
+}
+
+/** Whether a dimension's members are dates or date-times, as Power BI returns them. */
+const isDateMembers = (values: readonly Cell[]) => {
+  const type = dataTypeOf(values);
+  return type === 'date' || type === 'datetime';
+};
 
 function literal(value: Cell): string {
   if (value === null) return 'BLANK()';
@@ -294,7 +357,8 @@ function filterTable(filter: Filter): string {
 export function seriesDax(input: ChartInput, periods: readonly Period[], range: { from: string; to: string }): string {
   const time = input.time as NonNullable<ChartInput['time']>;
   const timeColumn = columnRef(time.column);
-  const rowsOf = periods.map(p => `ROW("__start", ${dateDax(p.start)}, "__end", ${dateDax(p.end)})`);
+  // A period appears once even when two periods share it (29 February a year earlier is 28 February).
+  const rowsOf = [...new Set(periods.map(p => `ROW("__start", ${dateDax(p.start)}, "__end", ${dateDax(p.end)})`))];
   const periodTable = rowsOf.length === 1 ? rowsOf[0] : `UNION(${rowsOf.join(', ')})`;
   const groups = input.groupBy ?? [];
   const filters = filterTables(input, range).map(filterTable);
@@ -335,14 +399,28 @@ export function hierarchyDax(input: ChartInput, range: { from: string; to: strin
 export function otherDax(input: ChartInput, range: { from: string; to: string } | undefined, top: readonly Cell[]): string {
   const column = columnRef((input.groupBy as ColumnRef[])[0] as ColumnRef);
   const known = top.filter(value => value !== null);
+  const asDate = isDateMembers(known);
   const conditions = [
-    ...(known.length > 0 ? [`NOT (${column} IN {${known.map(literal).join(', ')}})`] : []),
+    ...(known.length > 0 ? [`NOT (${column} IN {${known.map(value => memberLiteral(value, asDate)).join(', ')}})`] : []),
     ...(top.includes(null) ? [`NOT ISBLANK(${column})`] : []),
   ];
   const rest = `KEEPFILTERS(FILTER(ALL(${column}), ${conditions.length > 0 ? conditions.join(' && ') : 'TRUE()'}))`;
   const filters = filterTables(input, range).map(filter => `KEEPFILTERS(${filterTable(filter)})`);
   const values = input.measures.map((name, index) => `"${valueName(index)}", CALCULATE(${[measureRef(name), ...filters, rest].join(', ')})`);
   return `EVALUATE\nROW(${values.join(', ')})`;
+}
+
+/** The measures for the given members of the one groupBy column only. */
+export function membersDax(input: ChartInput, range: { from: string; to: string } | undefined, members: readonly Cell[]): string {
+  const column = columnRef((input.groupBy as ColumnRef[])[0] as ColumnRef);
+  const asDate = isDateMembers(members);
+  const args = [
+    column,
+    ...filterTables(input, range).map(filterTable),
+    `TREATAS({${members.map(value => memberLiteral(value, asDate)).join(', ')}}, ${column})`,
+    ...input.measures.map((name, index) => `"${valueName(index)}", ${measureRef(name)}`),
+  ];
+  return `EVALUATE\nSUMMARIZECOLUMNS(${args.join(', ')})`;
 }
 
 // ---- Running the queries ----
@@ -396,13 +474,15 @@ async function fetchSeries(client: UpstreamClient, input: ChartInput, periods: r
   const gi = groupIndexes(table.columns, groups);
   const vi = valueIndexes(table.columns, input.measures.length);
   const si = columnIndex(table.columns, '[__start]');
-  const startIndex = new Map(periods.map((p, index) => [isoDate(p.start), index]));
+  // One start can belong to two periods (a year earlier, 28 and 29 February both start on 28 February).
+  const startIndex = new Map<string, number[]>();
+  periods.forEach((p, index) => startIndex.set(isoDate(p.start), [...(startIndex.get(isoDate(p.start)) ?? []), index]));
   const entries: Entry[] = [];
   for (const row of table.rows) {
     const start = pick(row, si);
-    const period = typeof start === 'string' ? startIndex.get(start.slice(0, 10)) : undefined;
-    if (period === undefined) continue;
-    entries.push({ members: gi.map(index => pick(row, index)), period, level: null, other: false, values: vi.map(index => pick(row, index)) });
+    for (const period of typeof start === 'string' ? (startIndex.get(start.slice(0, 10)) ?? []) : []) {
+      entries.push({ members: gi.map(index => pick(row, index)), period, level: null, other: false, values: vi.map(index => pick(row, index)) });
+    }
   }
   return { entries, dax: [dax], truncated: table.truncated, otherRow: false };
 }
@@ -429,20 +509,18 @@ async function fetchFlat(client: UpstreamClient, input: ChartInput, range: { fro
     });
     return { entries, dax: [dax], truncated: table.truncated, otherRow: false };
   }
-  // The comparison run of a top N reads only the members of the main run (when none of them is blank).
-  const onlyTop =
+  // The comparison run of a top N reads only the members of the main run, written as values of their own type.
+  const dax =
     topMembers !== undefined && topMembers.length > 0 && topMembers.every(value => value !== null)
-      ? [{ column: groups[0] as ColumnRef, values: topMembers as Array<string | number | boolean> }]
-      : [];
-  const dax = summarizeDax({
-    measures: input.measures,
-    groupBy: groups,
-    filters: [...filterTables(input, range), ...onlyTop],
-    // The comparison run asks for the same members as the main run, not its own top N.
-    ...(topMembers === undefined && input.topN !== undefined ? { topN: input.topN } : {}),
-    ...(input.orderBy !== undefined ? { orderBy: input.orderBy } : {}),
-    ...(input.order !== undefined ? { order: input.order } : {}),
-  });
+      ? membersDax(input, range, topMembers)
+      : summarizeDax({
+          measures: input.measures,
+          groupBy: groups,
+          filters: filterTables(input, range),
+          ...(topMembers === undefined && input.topN !== undefined ? { topN: input.topN } : {}),
+          ...(input.orderBy !== undefined ? { orderBy: input.orderBy } : {}),
+          ...(input.order !== undefined ? { order: input.order } : {}),
+        });
   const queries = [dax];
   const table = await execute(client, input, dax);
   const gi = groupIndexes(table.columns, groups);
@@ -548,21 +626,22 @@ export async function chartData(client: UpstreamClient, input: ChartInput) {
 
   const main = periods && range ? await fetchSeries(client, input, periods, range) : await fetchFlat(client, input, range);
   const dax = [...main.dax];
-  let truncated = main.truncated;
+  // Power BI returned more rows than are read (MAX_ROWS): rows can be missing anywhere, so nothing is filled in.
+  let incomplete = main.truncated;
 
   // The comparison run: the same query, shifted.
-  let compareInfo: { kind: CompareKind; from: string; to: string } | null = null;
+  let compareInfo: { kind: CompareKind; from: string; to: string; complete: boolean } | null = null;
   let previous: Map<string, Cell[]> | undefined;
   if (input.compare && time && range) {
     const shifted = comparisonRange(time.from, time.to, input.compare, grain);
-    compareInfo = { kind: input.compare, from: shifted.from, to: shifted.to };
+    compareInfo = { kind: input.compare, from: shifted.from, to: shifted.to, complete: true };
     const shiftedRange = { from: shifted.from, to: shifted.to };
     let fetched: Fetched;
     if (periods) {
       const stop = addDays(parseDate(shifted.to), 1);
       const shiftedPeriods = periods.map(p => {
-        const end = shifted.shift(p.end);
-        return { label: shifted.shift(p.label), start: shifted.shift(p.start), end: end > stop ? stop : end };
+        const end = shifted.end(p.end);
+        return { label: shifted.start(p.label), start: shifted.start(p.start), end: end > stop ? stop : end };
       });
       fetched = await fetchSeries(client, input, shiftedPeriods, shiftedRange);
     } else {
@@ -570,12 +649,18 @@ export async function chartData(client: UpstreamClient, input: ChartInput) {
       fetched = await fetchFlat(client, input, shiftedRange, top);
     }
     dax.push(...fetched.dax);
-    truncated ||= fetched.truncated;
+    // A comparison answer Power BI cut short can lack members: their comparison is null without meaning "no value".
+    if (fetched.truncated) {
+      incomplete = true;
+      compareInfo.complete = false;
+    }
     previous = new Map(fetched.entries.map(entry => [memberKey(entry), entry.values]));
   }
 
-  // A time series has every member in every period: empty periods are null.
+  // A time series has every member in every period: empty periods are null. Only when the answer is whole and the
+  // filled series fits in MAX_ROWS; otherwise the rows are given as Power BI returned them, and gapsFilled is false.
   let entries = main.entries;
+  let gapsFilled = false;
   if (periods) {
     const byKey = new Map(entries.map(entry => [memberKey(entry), entry]));
     const members = new Map<string, Cell[]>();
@@ -588,13 +673,20 @@ export async function chartData(client: UpstreamClient, input: ChartInput) {
     }
     if (members.size === 0 && groups.length === 0) members.set('[]', []);
     // Members with the largest total of the first measure first, so a legend reads from the largest.
-    const ordered = [...members.entries()].sort((a, b) => (totals.get(b[0]) ?? 0) - (totals.get(a[0]) ?? 0)).map(([, value]) => value);
-    entries = [];
-    for (let period = 0; period < periods.length; period += 1) {
-      for (const memberList of ordered) {
-        const key = memberKey({ members: memberList, period, level: null, other: false });
-        entries.push(byKey.get(key) ?? { members: memberList, period, level: null, other: false, values: input.measures.map(() => null) });
+    const ordered = [...members.entries()].sort((a, b) => (totals.get(b[0]) ?? 0) - (totals.get(a[0]) ?? 0));
+    const rank = new Map(ordered.map(([key], index) => [key, index]));
+    if (!incomplete && members.size * periods.length <= MAX_ROWS) {
+      gapsFilled = true;
+      entries = [];
+      for (let period = 0; period < periods.length; period += 1) {
+        for (const [, memberList] of ordered) {
+          const key = memberKey({ members: memberList, period, level: null, other: false });
+          entries.push(byKey.get(key) ?? { members: memberList, period, level: null, other: false, values: input.measures.map(() => null) });
+        }
       }
+    } else {
+      const order = (entry: Entry) => rank.get(JSON.stringify(entry.members)) ?? 0;
+      entries = [...entries].sort((a, b) => (a.period as number) - (b.period as number) || order(a) - order(b));
     }
   }
 
@@ -658,22 +750,28 @@ export async function chartData(client: UpstreamClient, input: ChartInput) {
   }
 
   const maxRows = input.maxRows ?? DEFAULT_MAX_ROWS;
-  const allRows = entries.map(entry => columns.map(column => column(entry)));
+  // Only the rows that are returned are built.
+  const rowsOut = entries.slice(0, maxRows).map(entry => columns.map(column => column(entry)));
   const notes: string[] = [];
-  if (periods) notes.push('Every member has a row in every period; null means no value in that period.');
+  if (incomplete) notes.push(INCOMPLETE_NOTE);
+  if (periods && gapsFilled) notes.push('Every member has a row in every period; null means no value in that period.');
+  if (periods && !gapsFilled && !incomplete) {
+    notes.push(`Empty periods are left out: every member in every period would be more than ${MAX_ROWS} rows. Use fewer members (filters), a coarser grain or a shorter range.`);
+  }
   if (main.otherRow) notes.push('The last row is "Other": every member not in the top N, computed by Power BI.');
   if (input.hierarchy) notes.push('Level 0 is the grand total; on a subtotal row the inner dimensions are null.');
   if (previous) notes.push('change_ratio and versus_ratio are fractions: 0.12 is +12 %.');
   if (geoKinds.includes('country')) notes.push('ISO codes are given only for an exact match of a country name or code; otherwise null.');
-  if (allRows.length > maxRows || truncated) notes.push('Not every row is given: aggregate more (a coarser grain, fewer dimensions or topN).');
+  if (entries.length > maxRows) notes.push('Not every row is given: aggregate more (a coarser grain, fewer dimensions or topN).');
 
   const first = periods?.[0];
   const last = periods?.[periods.length - 1];
   return {
     fields,
-    rows: allRows.slice(0, maxRows),
-    rowCount: allRows.length,
-    truncated: truncated || allRows.length > maxRows,
+    rows: rowsOut,
+    rowCount: entries.length,
+    truncated: incomplete || entries.length > maxRows,
+    incomplete,
     time: time
       ? {
           field: periods ? (fields[0] as Field).name : null,
@@ -682,6 +780,7 @@ export async function chartData(client: UpstreamClient, input: ChartInput) {
           to: time.to,
           grain: grain ?? null,
           periods: periods ? periods.length : null,
+          gapsFilled,
           partialFirst: first ? first.start.getTime() !== first.label.getTime() : false,
           partialLast: last && grain ? last.end.getTime() !== addGrains(last.label, grain, 1).getTime() : false,
         }
