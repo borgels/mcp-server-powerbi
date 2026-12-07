@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
+
+Chart-ready data for charts and maps.
 
 - New read tool `powerbi_chart_data`: measures shaped for a chart or a map. Every field is described (role, data
   type, source, kind of place, unit); countries get ISO 3166-1 two- and three-letter codes on an exact match;
