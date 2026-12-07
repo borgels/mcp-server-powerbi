@@ -194,6 +194,7 @@ describe('gateway export', () => {
       ['find', 'read', true],
       ['model_columns', 'read', true],
       ['summarize', 'read', true],
+      ['chart_data', 'read', true],
       ['query', 'read', true],
       ['refresh_history', 'read', true],
       ['refresh_schedule', 'read', true],

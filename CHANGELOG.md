@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- New read tool `powerbi_chart_data`: measures shaped for a chart or a map. Every field is described (role, data
+  type, source, kind of place, unit); countries get ISO 3166-1 two- and three-letter codes on an exact match;
+  time series by day, week, month, quarter or year with every period present; hierarchy subtotals; top N plus
+  "Other"; previous period or previous year with the change; one measure against another; suggested views. Every
+  value is computed by Power BI as the signed-in person.
+
 ## 0.1.1
 
 Fixes from the review of 0.1.0 (#10), and two exports for a host.

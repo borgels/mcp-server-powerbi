@@ -40,6 +40,7 @@ import {
   summarizeInputShape,
   summarizeOutputShape,
 } from '../powerbi/dax.js';
+import { chartData, chartInputShape, chartOutputShape } from '../powerbi/chart.js';
 import {
   DEFAULT_HISTORY,
   MAX_HISTORY,
@@ -282,6 +283,19 @@ export const POWERBI_TOOLS: ToolDefinition[] = [
     summary: 'Summarized measures.',
     upstream: EXECUTE_QUERIES,
     handler: async (client, input) => summarize(client, input),
+  }),
+  defineTool({
+    name: 'powerbi_chart_data',
+    title: 'Chart-ready data (Power BI)',
+    description:
+      'Compute measures of a semantic model shaped for a chart or a map, to draw it yourself: every field described (time, dimension, measure, data type, unit), countries with ISO 3166-1 two- and three-letter codes for a choropleth or heat map, regions, cities, postal codes and coordinates marked, a time series by day, week, month, quarter or year with empty periods as null, a hierarchy with subtotals (treemap, sunburst), the top N plus "Other", the previous period or year with the change, and one measure against another (actual against budget). suggestedViews names views that fit. Built from names, not DAX; Power BI computes every value. Row-level security applies to the person.',
+    inputShape: { workspaceId: workspaceIdInput, datasetId: datasetIdInput, ...chartInputShape, maxRows: maxRowsInput },
+    outputShape: chartOutputShape,
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Computed chart-ready data.',
+    upstream: EXECUTE_QUERIES,
+    handler: async (client, input) => chartData(client, input),
   }),
   defineTool({
     name: 'powerbi_query',

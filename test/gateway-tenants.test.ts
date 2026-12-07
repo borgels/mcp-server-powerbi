@@ -185,6 +185,7 @@ const SAMPLE_INPUTS: Record<string, GatewayJsonObject> = {
   find: { name: 'sales' },
   model_columns: { datasetId: 'd1' },
   summarize: { workspaceId: 'w1', datasetId: 'd1', measures: ['Sales Amount'] },
+  chart_data: { workspaceId: 'w1', datasetId: 'd1', measures: ['Sales Amount'], groupBy: [{ table: 'Geo', column: 'Country' }] },
   query: { datasetId: 'd1', query: 'EVALUATE ROW("x", 1)' },
   refresh_history: { workspaceId: 'w1', datasetId: 'd1' },
   refresh_schedule: { datasetId: 'd1' },

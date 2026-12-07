@@ -22,6 +22,7 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server for [Microsof
 | `powerbi_find` | Find reports and models by name across the person's workspaces (at most 200 searched; the answer says whether all were). |
 | `powerbi_model_columns` | Tables and columns of a model (`COLUMNSTATISTICS()`; measures are not listed by the API). |
 | `powerbi_summarize` | Measures grouped by columns, filtered by values or a date range, optionally the top N. Built from names, never from DAX text. |
+| `powerbi_chart_data` | Measures shaped for a chart or a map: typed fields, countries with ISO codes, time series with every period, hierarchy subtotals, top N plus "Other", previous period or year, measure against measure. |
 | `powerbi_query` *(broad)* | One DAX query (`EVALUATE ...`) through Execute Queries. |
 | `powerbi_refresh_history` | The latest refreshes of a model and why one failed. |
 | `powerbi_refresh_schedule` | When a model refreshes automatically. |
@@ -29,10 +30,24 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server for [Microsof
 
 Every tool answers in a fixed form (`outputSchema`). A DAX answer is `{ columns, rows, rowCount, truncated }`: the column names as Power BI gives them (`Table[Column]`, `[Measure]`) and one array of values per row.
 
+### Chart-ready data
+
+`powerbi_chart_data` gives an AI app what it needs to draw a chart or a map itself, rather than a picture of one. The answer is `{ fields, rows, ... }`, where each field has a `role` (`time`, `dimension`, `level`, `measure`, `comparison`, `change`, `change_ratio`, `versus_difference`, `versus_ratio`, `geo_code`), a `dataType`, its `source` in the model, a `geo` kind and a `unit`.
+
+- **Maps:** a dimension whose name or values show it holds countries gets two extra fields with the ISO 3166-1 two- and three-letter codes, the keys most map libraries use. Codes are given only on an exact match of a code or a country name (in English, the Nordic languages, German, Dutch, French, Spanish, Italian, Portuguese, Polish, Czech and the Baltic languages); anything else is `null`. Region, municipality, city, postal code, latitude and longitude columns are marked in `geo`.
+- **Time series:** `time: { column, from, to, grain }` with `day`, `week` (from Monday), `month`, `quarter` or `year` returns one row per member and period, at most 400 periods; a period without a value is `null`, not left out (`time.gapsFilled`). When every member in every period would be more than 10,000 rows, empty periods are left out instead.
+- **Incomplete answers:** when Power BI returns more rows than are read (10,000), `incomplete` is true and nothing is filled in, since a missing row is then not a sign of no value.
+- **Hierarchies:** `hierarchy: true` with the levels in `groupBy`, outermost first, adds subtotals and a grand total (`ROLLUPADDISSUBTOTAL`) and a `Level` field.
+- **Top N:** `topN` on one dimension, plus one row `Other` for every other member.
+- **Comparisons:** `compare: previous_period | previous_year` (needs `time`) adds the measure for the comparison range, the change and the change ratio. The previous period has the same number of periods (or days) just before and ends on the last day of a month or quarter (April compares with 1-31 March); a year earlier keeps each date, and 29 February compares with 28 February. `versus: "<measure>"` compares the other measures with that one per row (actual against budget).
+- `suggestedViews` lists views that fit the data, as a hint.
+
+Power BI computes every value, subtotals, the rest after a top N and the comparison included, so measures that do not add up (averages, distinct counts, ratios) stay correct. The queries are built from names as in `powerbi_summarize`, run as the signed-in person (row-level security applies) and are listed in `dax`. Execute Queries does not return the model's format strings, so a unit is only given when the caller passes it in `units`.
+
 ### What Power BI requires
 
 - **Delegated permissions** on the Power BI Service for the app that signs the person in (`Workspace.Read.All`, `Report.Read.All`, `Dataset.Read.All`, and `Dataset.ReadWrite.All` for `powerbi_refresh_dataset`). A service principal is not supported by this server: Execute Queries does not support one against a model with row-level security, and a person's own rights are what should apply.
-- **DAX queries** (`powerbi_query`, `powerbi_summarize`, `powerbi_model_columns`) need Read **and Build** permission on the model and the tenant setting *Dataset Execute Queries REST API* (on by default). One query per call, at most 100,000 rows, 1,000,000 values or 15 MB, 120 queries per minute per person ([Microsoft](https://learn.microsoft.com/en-us/rest/api/power-bi/datasets/execute-queries)).
+- **DAX queries** (`powerbi_query`, `powerbi_summarize`, `powerbi_chart_data`, `powerbi_model_columns`) need Read **and Build** permission on the model and the tenant setting *Dataset Execute Queries REST API* (on by default). One query per call, at most 100,000 rows, 1,000,000 values or 15 MB, 120 queries per minute per person ([Microsoft](https://learn.microsoft.com/en-us/rest/api/power-bi/datasets/execute-queries)).
 - **Licence:** Power BI Pro or Premium Per User, unless the content is on a Premium or Fabric capacity (F64 or larger).
 - **Refreshes:** 8 on-demand refreshes per model per day on Pro, 48 on Premium or Fabric capacity.
 
