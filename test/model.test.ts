@@ -127,6 +127,26 @@ describe('powerbi_change_model', () => {
     expect(data).toMatchObject({ total: 1, ok: 1, failed: 0, unknown: 0, daxChecked: 1 });
   });
 
+  it('answers with the values each row changed or deleted, as they were before', async () => {
+    const { result } = await change([
+      { action: 'update_measure', table: 'Sales', name: 'Revenue', newName: 'Turnover', formatString: '#,##0.00' },
+      { action: 'update_column', table: 'Sales', name: 'Amount', description: 'Net amount', isHidden: true },
+      { action: 'update_relationship', fromTable: 'Sales', fromColumn: 'CustomerKey', toTable: 'Customer', toColumn: 'CustomerKey', crossFilteringBehavior: 'bothDirections' },
+      { action: 'delete_measure', table: 'Sales', name: 'Gross Profit' },
+      { action: 'set_translation', culture: 'da-DK', objectType: 'measure', table: 'Sales', name: 'Total Cost', caption: 'Omkostninger' },
+      { action: 'create_measure', table: 'Sales', name: 'New One', expression: '1' },
+    ]);
+    expect(result.isError, texts(result).join(' ')).toBeUndefined();
+    const items = (result.structuredContent as { items: Array<{ result: { before?: Record<string, unknown> } }> }).items;
+    // Each row's values are read just before it, after the rows above it (row 0 renamed Revenue).
+    expect(items[0]!.result.before).toEqual({ name: 'Revenue', formatString: '#,##0' });
+    expect(items[1]!.result.before).toEqual({ description: null, isHidden: null });
+    expect(items[2]!.result.before).toEqual({ crossFilteringBehavior: 'oneDirection', isActive: true });
+    expect(items[3]!.result.before).toEqual({ table: 'Sales', name: 'Gross Profit', expression: '[Turnover] - [Total Cost]', formatString: null, displayFolder: null, description: null, isHidden: null });
+    expect(items[4]!.result.before).toEqual({ caption: null, description: null, displayFolder: null });
+    expect(items[5]!.result.before).toBeUndefined();
+  });
+
   it('renames a measure and updates the measures and translations that refer to it', async () => {
     const { result, fetchImpl } = await change([{ action: 'update_measure', table: 'Sales', name: 'Revenue', newName: 'Sales Amount' }]);
     expect(result.isError, texts(result).join(' ')).toBeUndefined();

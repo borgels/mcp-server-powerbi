@@ -446,7 +446,7 @@ export const POWERBI_TOOLS: ToolDefinition[] = [
     annotations: WRITE_TOOL_ANNOTATIONS,
     returnsUpstreamContent: false,
     summary: 'Changed the semantic model.',
-    batch: { maxItems: MAX_MODEL_CHANGES, itemLogFields: ['action'] },
+    batch: { maxItems: MAX_MODEL_CHANGES, itemLogFields: ['action', 'table', 'name', 'group'] },
     upstream: [
       ...GET_DEFINITION,
       ...EXECUTE_QUERIES,

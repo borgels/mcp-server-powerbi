@@ -60,7 +60,7 @@ Power BI computes every value, subtotals, the rest after a top N and the compari
 
 Renaming a measure or column updates references in the model's own DAX, relationships, hierarchies, sorting and translations. Reports in the Power BI service refer to fields by name, so a visual that uses a renamed field must be updated in the report. New calculated columns and calculation groups get their values at the next refresh. Data is never purged (`allowPurgeData` is never set), no table or data column is ever deleted, and `.platform` is never sent.
 
-The answer has one outcome per row, as every batch tool does: all `ok`, all `failed` (Power BI refused the write; nothing changed) or all `unknown` (no answer; read the model before trying again).
+Each row's result names the object and, for a row that changed or deleted something, `before`: the values it had just before that row (`null` when it had none), so the caller can say what changed and undo it by hand. The rows' `action`, `table`, `name` and `group` are the fields a host may log per row (`itemLogFields`). The answer has one outcome per row, as every batch tool does: all `ok`, all `failed` (Power BI refused the write; nothing changed) or all `unknown` (no answer; read the model before trying again).
 
 ### What Power BI requires
 
