@@ -211,8 +211,7 @@ describe('powerbi_change_model', () => {
         name: 'Time Intelligence',
         items: [{ name: 'Current', expression: 'SELECTEDMEASURE()' }, { name: 'YTD', expression: "CALCULATE(SELECTEDMEASURE(), DATESYTD(Sales[OrderDate]))" }],
       },
-      { action: 'delete_relationship', fromTable: 'Sales', fromColumn: 'CustomerKey', toTable: 'Customer', toColumn: 'CustomerKey' },
-      { action: 'create_relationship', fromTable: 'Customer', fromColumn: 'CustomerKey', toTable: 'Sales', toColumn: 'CustomerKey', crossFilteringBehavior: 'bothDirections' },
+      { action: 'update_relationship', fromTable: 'Sales', fromColumn: 'CustomerKey', toTable: 'Customer', toColumn: 'CustomerKey', crossFilteringBehavior: 'bothDirections' },
       { action: 'create_hierarchy', table: 'Customer', name: 'Place', levels: [{ name: 'Region', column: 'Region' }, { name: 'Country', column: 'Country' }] },
       { action: 'set_translation', culture: 'de-DE', objectType: 'measure', table: 'Sales', name: 'Revenue', caption: 'Umsatz' },
       { action: 'create_calculated_column', table: 'Sales', name: 'Big', expression: 'Sales[Amount] > 1000', dataType: 'boolean' },
@@ -224,12 +223,96 @@ describe('powerbi_change_model', () => {
     expect((group.partitions as Array<{ source: { type: string } }>)[0]!.source.type).toBe('calculationGroup');
     expect(model.discourageImplicitMeasures).toBe(true);
     expect((model.relationships as Array<Record<string, unknown>>)).toHaveLength(1);
-    expect((model.relationships as Array<Record<string, unknown>>)[0]).toMatchObject({ fromTable: 'Customer', crossFilteringBehavior: 'bothDirections' });
+    expect((model.relationships as Array<Record<string, unknown>>)[0]).toMatchObject({ fromTable: 'Sales', crossFilteringBehavior: 'bothDirections' });
     expect(JSON.stringify(model.cultures)).toContain('Umsatz');
     const notes = (result.structuredContent as { notes: string[] }).notes.join(' ');
     expect(notes).toContain('powerbi_refresh_dataset');
     const queries = calls(fetchImpl, '/executeQueries').map(([, init]) => JSON.parse(String(init.body)).queries[0].query as string);
     expect(queries.some(q => q.includes("COLUMN 'Sales'[Big] = Sales[Amount] > 1000"))).toBe(true);
+  });
+
+  it('never removes, deactivates or narrows a relationship in a model with row-level security', async () => {
+    const rel = { fromTable: 'Sales', fromColumn: 'CustomerKey', toTable: 'Customer', toColumn: 'CustomerKey' };
+    for (const item of [{ action: 'delete_relationship', ...rel }, { action: 'update_relationship', ...rel, isActive: false }]) {
+      const { result, fetchImpl } = await change([item]);
+      expect(result.isError).toBe(true);
+      expect(texts(result).join(' ')).toContain('row-level security');
+      expect(calls(fetchImpl, '/updateDefinition')).toHaveLength(0);
+    }
+    // Without a role filter, a relationship nothing else uses can go.
+    const bim = sampleBim();
+    (bim.model as Record<string, unknown>).roles = [];
+    const { result } = await change([{ action: 'delete_relationship', ...rel }], router({}, bim));
+    expect(result.isError, texts(result).join(' ')).toBeUndefined();
+  });
+
+  it('refuses a column rename or delete that column-level security or an unqualified reference depends on', async () => {
+    const bim = sampleBim();
+    const model = bim.model as { roles: Array<Record<string, unknown>>; tables: Array<{ name: string; measures?: Array<Record<string, unknown>> }> };
+    model.roles[0]!.tablePermissions = [
+      { name: 'Customer', filterExpression: 'Customer[Region] = "Nordic"' },
+      { name: 'Sales', columnPermissions: [{ name: 'Cost', metadataPermission: 'none' }] },
+    ];
+    model.tables[0]!.measures!.push({ name: 'Units', expression: 'SUMX(Sales, [OrderDate])' });
+    const secured = await change([{ action: 'update_column', table: 'Sales', name: 'Cost', newName: 'Costs' }], router({}, bim));
+    expect(texts(secured.result).join(' ')).toContain('column-level security');
+    const bare = await change([{ action: 'update_column', table: 'Sales', name: 'OrderDate', newName: 'Order Date' }], router({}, bim));
+    expect(texts(bare.result).join(' ')).toContain('without its table');
+    expect(calls(bare.fetchImpl, '/updateDefinition')).toHaveLength(0);
+  });
+
+  it('checks a measure together with a calculated column made in the same call, but not a name renamed in it', async () => {
+    const { result, fetchImpl } = await change([
+      { action: 'create_calculated_column', table: 'Sales', name: 'Margin', expression: 'Sales[Amount] - Sales[Cost]' },
+      { action: 'create_measure', table: 'Sales', name: 'Total Margin', expression: 'SUM(Sales[Margin])' },
+    ]);
+    expect(result.isError, texts(result).join(' ')).toBeUndefined();
+    const queries = calls(fetchImpl, '/executeQueries').map(([, init]) => JSON.parse(String(init.body)).queries[0].query as string);
+    const measureQuery = queries.find(q => q.includes('MEASURE'))!;
+    expect(measureQuery).toContain("COLUMN 'Sales'[Margin] = Sales[Amount] - Sales[Cost]");
+    expect(measureQuery).toContain("IFERROR('Sales'[Total Margin], BLANK())");
+    expect(measureQuery).toContain('FALSE()');
+
+    const renamed = await change([
+      { action: 'update_measure', table: 'Sales', name: 'Revenue', newName: 'Turnover' },
+      { action: 'create_measure', table: 'Sales', name: 'Double', expression: '[Turnover] * 2' },
+    ]);
+    expect(renamed.result.isError).toBe(true);
+    expect(texts(renamed.result).join(' ')).toContain('Row 1: The expression uses a name given in the same call');
+  });
+
+  it('names only the measure Power BI refuses, also when another measure uses a later one', async () => {
+    const fetchImpl = router({
+      [`POST ${QUERIES}`]: (_url, init) => {
+        const query = JSON.parse(String(init.body)).queries[0].query as string;
+        if (query.includes('NOPE(')) return new Response('bad', { status: 400 });
+        // [A] uses [B]: alone, A is not accepted until B is defined.
+        if (query.includes("'Sales'[A] =") && !query.includes("'Sales'[B] =")) return new Response('bad', { status: 400 });
+        return ok();
+      },
+    });
+    const { result } = await change(
+      [
+        { action: 'create_measure', table: 'Sales', name: 'A', expression: '[B] + 1' },
+        { action: 'create_measure', table: 'Sales', name: 'B', expression: '[Revenue]' },
+        { action: 'create_measure', table: 'Sales', name: 'C', expression: 'NOPE()' },
+      ],
+      fetchImpl,
+    );
+    const text = texts(result).join(' ');
+    expect(text).toContain('Row 2');
+    expect(text).not.toContain('Row 0');
+    expect(text).not.toContain('Row 1');
+  });
+
+  it('reports a write as unknown when Power BI accepted it but asking how it ended failed', async () => {
+    const op = 'cccccccc-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const fetchImpl = router({
+      [`POST ${MODEL}/updateDefinition`]: () => new Response(null, { status: 202, headers: { 'x-ms-operation-id': op } }),
+      [`GET ${FABRIC}/operations/${op}`]: () => new Response(null, { status: 401 }),
+    });
+    const { result } = await change([{ action: 'update_table', table: 'Sales', isHidden: true }], fetchImpl);
+    expect(result.structuredContent).toMatchObject({ unknown: 1, failed: 0 });
   });
 
   it('reports a refused write as failed, and a write without an answer as unknown', async () => {

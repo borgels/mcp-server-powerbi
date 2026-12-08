@@ -192,6 +192,19 @@ export class FabricOperationPendingError extends Error {
 }
 
 /**
+ * Power BI accepted a long-running operation, but asking how it went failed (an expired token, a lost connection, an
+ * error answer): it may have been carried out. A kind of FabricOperationPendingError, so a caller that treats an
+ * unfinished operation as unknown treats this one the same.
+ */
+export class FabricOperationUnconfirmedError extends FabricOperationPendingError {
+  constructor() {
+    super(0);
+    this.message = 'Power BI accepted the operation, but how it ended could not be read; it may have been carried out.';
+    this.name = 'FabricOperationUnconfirmedError';
+  }
+}
+
+/**
  * A view of the client that only allows GET. A read-only tool that needs a
  * POST (e.g. a search endpoint that takes a body) should get an explicit,
  * named method here rather than the full client.
@@ -407,7 +420,13 @@ export class PowerbiClient implements UpstreamClient {
       }
       await this.sleep(wait);
       waited += wait;
-      const state = (await this.request<unknown>('GET', stateUrl, undefined, undefined, true)) as Record<string, unknown> | null;
+      let state: Record<string, unknown> | null;
+      try {
+        state = (await this.request<unknown>('GET', stateUrl, undefined, undefined, true)) as Record<string, unknown> | null;
+      } catch {
+        // The operation was accepted: a failed poll says nothing about whether it was carried out.
+        throw new FabricOperationUnconfirmedError();
+      }
       const status = typeof state?.status === 'string' ? state.status : '';
       if (status === 'Succeeded') {
         return wantResult ? ((await this.request<T>('GET', `${stateUrl}/result`, undefined, undefined, true)) ?? null) : null;

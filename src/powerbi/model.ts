@@ -3,7 +3,7 @@ import { z } from 'zod/v4';
 import { batchItems, batchOutputShape, BatchRefusedError, type BatchOutcome } from '../batch.js';
 import { encodePathParam } from '../path-params.js';
 import { PowerbiHttpError } from '../errors.js';
-import { FabricOperationError, FabricOperationPendingError, type UpstreamClient } from './client.js';
+import { FabricOperationError, FabricOperationPendingError, FabricOperationUnconfirmedError, type UpstreamClient } from './client.js';
 import { asObject, datasetPath } from './resources.js';
 
 /**
@@ -370,6 +370,41 @@ function qualifiedPattern(table: string, name: string): RegExp {
   return new RegExp(`(?:${quoted}${bare})\\s*\\[${escapeRegExp(escapeBracket(name))}\\]`, 'gi');
 }
 
+/** `[Name]` without a table in front of it (a column named in a row context, or a measure). */
+function unqualifiedPattern(name: string): RegExp {
+  return new RegExp(`(?<!(?:'|[A-Za-z0-9_])\\s*)\\[${escapeRegExp(escapeBracket(name))}\\]`, 'gi');
+}
+
+function matches(pattern: RegExp, text: string): boolean {
+  pattern.lastIndex = 0;
+  return pattern.test(text);
+}
+
+/** True when a security role filters rows: then relationships decide what its filter reaches. */
+function hasRowLevelSecurity(model: Raw): boolean {
+  return list(model.roles).some(role => list(role.tablePermissions).some(p => typeof p.filterExpression === 'string' && p.filterExpression.trim() !== ''));
+}
+
+/** The security role that protects a column (column-level security), or undefined. */
+function columnSecuredBy(model: Raw, table: string, column: string): string | undefined {
+  for (const role of list(model.roles)) {
+    for (const permission of list(role.tablePermissions)) {
+      if (same(String(permission.name), table) && list(permission.columnPermissions).some(c => same(String(c.name), column))) return String(role.name);
+    }
+  }
+  return undefined;
+}
+
+/** Every DAX expression in the model with a label, editable or not. */
+function allExpressions(model: Raw, except?: Raw): Array<{ text: string; label: string }> {
+  return [
+    ...editableExpressions(model)
+      .filter(e => except === undefined || (e.owner !== except && e.owner !== except.formatStringDefinition))
+      .map(e => ({ text: str(e.owner[e.key]) ?? '', label: e.label })),
+    ...protectedExpressions(model),
+  ];
+}
+
 /** Every DAX expression the server may rewrite: measures, calculated columns, calculation items and their formats. */
 function editableExpressions(model: Raw): Array<{ owner: Raw; key: string; label: string }> {
   const out: Array<{ owner: Raw; key: string; label: string }> = [];
@@ -491,6 +526,8 @@ interface ChangeState {
   checks: DaxCheck[];
   newTables: Set<string>;
   notes: Set<string>;
+  /** New names given in this call: Power BI does not know them yet, so a DAX check cannot use them. */
+  renamed: string[];
 }
 
 const REPORT_NAME_NOTE =
@@ -533,6 +570,7 @@ function applyChange(state: ChangeState, change: ModelChange, index: number): Ap
         }
         renameInCultures(model, String(table.name), 'measures', oldName, change.newName);
         measure.name = change.newName;
+        state.renamed.push(change.newName);
         state.notes.add(REPORT_NAME_NOTE);
       }
       if (change.expression !== undefined) measure.expression = change.expression;
@@ -544,6 +582,11 @@ function applyChange(state: ChangeState, change: ModelChange, index: number): Ap
       if (change.moveToTable !== undefined && !same(change.moveToTable, String(table.name))) {
         home = requireTable(model, change.moveToTable);
         if (asObject(home).calculationGroup) throw new Error('A measure cannot be moved to a calculation group.');
+        const inPerspective = usedInPerspective(model, String(table.name), 'measures', String(measure.name));
+        if (inPerspective) throw new Error(`The measure is in the perspective "${inPerspective}", which this server does not change.`);
+        const qualified = qualifiedPattern(String(table.name), String(measure.name));
+        const user = allExpressions(model).find(e => matches(qualified, e.text));
+        if (user) throw new Error(`The measure is named with its table in ${user.label}; change that first.`);
         table.measures = list(table.measures).filter(m => m !== measure);
         ensureList(home, 'measures').push(measure);
         moveInCultures(model, String(table.name), String(home.name), String(measure.name));
@@ -599,6 +642,7 @@ function applyChange(state: ChangeState, change: ModelChange, index: number): Ap
       }
       if (change.newName !== undefined && !same(change.newName, String(column.name))) {
         renameColumn(model, table, column, change.newName);
+        state.renamed.push(change.newName);
         state.notes.add(REPORT_NAME_NOTE);
       }
       setText(column, 'formatString', change.formatString);
@@ -665,6 +709,9 @@ function applyChange(state: ChangeState, change: ModelChange, index: number): Ap
     case 'update_relationship': {
       const relationship = findRelationship(model, change);
       if (!relationship) throw new Error('There is no such relationship in the model.');
+      const narrows = change.isActive === false || (change.crossFilteringBehavior === 'oneDirection' && relationship.crossFilteringBehavior === 'bothDirections');
+      if (narrows && hasRowLevelSecurity(model)) throw new Error(RLS_RELATIONSHIP);
+      if (change.isActive === false) relationshipInUse(model, relationship);
       if (change.crossFilteringBehavior === 'bothDirections') relationship.crossFilteringBehavior = 'bothDirections';
       if (change.crossFilteringBehavior === 'oneDirection') delete relationship.crossFilteringBehavior;
       if (change.isActive === true) delete relationship.isActive;
@@ -674,6 +721,8 @@ function applyChange(state: ChangeState, change: ModelChange, index: number): Ap
     case 'delete_relationship': {
       const relationship = findRelationship(model, change);
       if (!relationship) throw new Error('There is no such relationship in the model.');
+      if (hasRowLevelSecurity(model)) throw new Error(RLS_RELATIONSHIP);
+      relationshipInUse(model, relationship);
       model.relationships = list(model.relationships).filter(r => r !== relationship);
       return { action: change.action, object: relationshipLabel(relationship) };
     }
@@ -698,6 +747,8 @@ function applyChange(state: ChangeState, change: ModelChange, index: number): Ap
       if (!hierarchy) throw new Error(`There is no hierarchy "${change.name}" in the table "${change.table}".`);
       const perspective = usedInPerspective(model, String(table.name), 'hierarchies', String(hierarchy.name));
       if (perspective) throw new Error(`The hierarchy is in the perspective "${perspective}", which this server does not change.`);
+      const variation = tables(model).some(t => list(t.columns).some(c => list(c.variations).some(v => { const d = asObject(v.defaultHierarchy); return same(String(d.table ?? ''), String(table.name)) && same(String(d.hierarchy ?? ''), String(hierarchy.name)); })));
+      if (variation) throw new Error('The hierarchy is used by a column variation, which this server does not change.');
       table.hierarchies = list(table.hierarchies).filter(h => h !== hierarchy);
       removeFromCultures(model, String(table.name), 'hierarchies', String(hierarchy.name));
       return { action: change.action, object: `'${String(table.name)}' ${String(hierarchy.name)}` };
@@ -707,6 +758,7 @@ function applyChange(state: ChangeState, change: ModelChange, index: number): Ap
     case 'create_calculation_group': {
       if (findTable(model, change.name)) throw new Error(`There is already a table named "${change.name}".`);
       const columnName = change.columnName ?? 'Name';
+      if (same(columnName, 'Ordinal')) throw new Error('The column of a calculation group cannot be named "Ordinal": that is its sort column.');
       const items = change.items.map((item, ordinal) => {
         const out: Raw = { name: item.name, expression: item.expression, ordinal };
         if (item.formatStringExpression) out.formatStringDefinition = { expression: item.formatStringExpression };
@@ -767,6 +819,16 @@ function applyChange(state: ChangeState, change: ModelChange, index: number): Ap
   }
 }
 
+const RLS_RELATIONSHIP =
+  'The model has row-level security, and its roles filter through the relationships: removing, deactivating or narrowing one could let a role see more rows, which this server never changes. Change it in Power BI Desktop.';
+
+/** Refuses when an expression activates the relationship with USERELATIONSHIP. */
+function relationshipInUse(model: Raw, relationship: Raw): void {
+  const ends = [qualifiedPattern(String(relationship.fromTable), String(relationship.fromColumn)), qualifiedPattern(String(relationship.toTable), String(relationship.toColumn))];
+  const user = allExpressions(model).find(e => /USERELATIONSHIP/i.test(e.text) && ends.some(p => matches(p, e.text)));
+  if (user) throw new Error(`The relationship is used with USERELATIONSHIP in ${user.label}; change that first.`);
+}
+
 function relationshipLabel(relationship: Raw): string {
   return `'${String(relationship.fromTable)}'[${String(relationship.fromColumn)}] -> '${String(relationship.toTable)}'[${String(relationship.toColumn)}]`;
 }
@@ -790,19 +852,13 @@ function columnUse(model: Raw, table: Raw, column: Raw): string | undefined {
   if (list(table.columns).some(c => c !== column && typeof c.sortByColumn === 'string' && same(c.sortByColumn, name))) return 'the sorting of another column';
   const perspective = usedInPerspective(model, tableName, 'columns', name);
   if (perspective) return `the perspective "${perspective}"`;
+  const role = columnSecuredBy(model, tableName, name);
+  if (role) return `the column-level security of the role "${role}"`;
+  // Named with its table, or without it (in a row context, `[Name]` may mean this column from any expression).
   const qualified = qualifiedPattern(tableName, name);
-  for (const e of protectedExpressions(model)) {
-    qualified.lastIndex = 0;
-    if (qualified.test(e.text)) return e.label;
-  }
-  for (const e of editableExpressions(model)) {
-    if (e.owner === column) continue;
-    const text = str(e.owner[e.key]) ?? '';
-    qualified.lastIndex = 0;
-    const sameTableColumn = list(table.columns).includes(e.owner) && bracketPattern(name).test(text);
-    if (qualified.test(text) || sameTableColumn) return e.label;
-  }
-  return undefined;
+  const bare = unqualifiedPattern(name);
+  const user = allExpressions(model, column).find(e => matches(qualified, e.text) || matches(bare, e.text));
+  return user?.label;
 }
 
 function renameColumn(model: Raw, table: Raw, column: Raw, newName: string): void {
@@ -814,10 +870,20 @@ function renameColumn(model: Raw, table: Raw, column: Raw, newName: string): voi
   }
   const perspective = usedInPerspective(model, tableName, 'columns', oldName);
   if (perspective) throw new Error(`The column is in the perspective "${perspective}", which this server does not change.`);
+  const role = columnSecuredBy(model, tableName, oldName);
+  if (role) throw new Error(`The column has column-level security in the role "${role}", which this server never changes.`);
   const qualified = qualifiedPattern(tableName, oldName);
+  const bare = unqualifiedPattern(oldName);
   for (const e of protectedExpressions(model)) {
-    qualified.lastIndex = 0;
-    if (qualified.test(e.text)) throw new Error(`The column is used in ${e.label}, which this server never changes.`);
+    if (matches(qualified, e.text) || matches(bare, e.text)) throw new Error(`The column is used in ${e.label}, which this server never changes.`);
+  }
+  // `[Old]` without a table is rewritten only in a calculated column of the same table, where it can only mean this
+  // column. Anywhere else it may name another table's column or a column made inside the expression.
+  for (const e of editableExpressions(model)) {
+    if (list(table.columns).includes(e.owner)) continue;
+    if (matches(bare, str(e.owner[e.key]) ?? '')) {
+      throw new Error(`The column is named without its table in ${e.label}, so the reference cannot be told apart: write it as '${tableName}'[${oldName}] first, or rename it in Power BI Desktop.`);
+    }
   }
   const replacement = `'${escapeQuote(tableName)}'[${escapeBracket(newName)}]`;
   for (const e of editableExpressions(model)) {
@@ -825,7 +891,7 @@ function renameColumn(model: Raw, table: Raw, column: Raw, newName: string): voi
     if (!text) continue;
     let next = text.replace(qualifiedPattern(tableName, oldName), replacement);
     // A calculated column may name a column of its own table without the table.
-    if (list(table.columns).includes(e.owner)) next = next.replace(bracketPattern(oldName), `[${escapeBracket(newName)}]`);
+    if (list(table.columns).includes(e.owner)) next = next.replace(unqualifiedPattern(oldName), `[${escapeBracket(newName)}]`);
     if (next !== text) e.owner[e.key] = next;
   }
   for (const r of list(model.relationships)) {
@@ -943,50 +1009,74 @@ async function daxAccepted(client: UpstreamClient, workspaceId: string, datasetI
   }
 }
 
-function measureQuery(measures: DaxCheck[]): string {
-  const defines = measures.map(m => `MEASURE ${measureRef(m.table, m.name)} = ${m.expression}`).join('\n');
-  const row = measures.map((m, i) => `"c${i}", ${measureRef(m.table, m.name)}`).join(', ');
-  return `DEFINE\n${defines}\nEVALUATE ROW(${row})`;
-}
-
-function columnQuery(check: DaxCheck, measures: DaxCheck[]): string {
-  const name = check.checkName ?? check.name;
-  const defines = [
-    ...measures.map(m => `MEASURE ${measureRef(m.table, m.name)} = ${m.expression}`),
-    `COLUMN ${measureRef(check.table, name)} = ${check.expression}`,
-  ].join('\n');
-  return `DEFINE\n${defines}\nEVALUATE TOPN(1, SELECTCOLUMNS('${escapeQuote(check.table)}', "c", ${measureRef(check.table, name)}))`;
+function columnDefine(check: DaxCheck): string {
+  return `COLUMN ${measureRef(check.table, check.checkName ?? check.name)} = ${check.expression}`;
 }
 
 /**
- * Lets Power BI check every new or changed measure and calculated column with DAX queries. All measures in one query
- * first; only when that fails, one by one (each with the measures before it that passed), to name the rows at fault.
- * Returns the indexes of the rows Power BI did not accept.
+ * The measures, with the calculated columns they may use defined in the query too. Each measure is wrapped in IFERROR
+ * and the row filtered away: Power BI binds every name and checks the syntax, but nothing is computed, and a measure
+ * that is valid but errors at the grand total is not refused.
  */
-async function checkDax(client: UpstreamClient, workspaceId: string, datasetId: string, checks: DaxCheck[]): Promise<Set<number>> {
+function measureQuery(measures: DaxCheck[], columns: DaxCheck[]): string {
+  const defines = [...columns.map(columnDefine), ...measures.map(m => `MEASURE ${measureRef(m.table, m.name)} = ${m.expression}`)].join('\n');
+  const row = measures.map((m, i) => `"c${i}", IFERROR(${measureRef(m.table, m.name)}, BLANK())`).join(', ');
+  return `DEFINE\n${defines}\nEVALUATE FILTER(ROW(${row}), FALSE())`;
+}
+
+/** A calculated column, with the other new columns that passed defined before it. */
+function columnQuery(check: DaxCheck, columns: DaxCheck[]): string {
+  const defines = [...columns, check].map(columnDefine).join('\n');
+  return `DEFINE\n${defines}\nEVALUATE TOPN(1, SELECTCOLUMNS('${escapeQuote(check.table)}', "c", ${measureRef(check.table, check.checkName ?? check.name)}))`;
+}
+
+/** The most DAX queries one call makes to find the rows at fault. */
+const MAX_CHECK_QUERIES = 60;
+
+/**
+ * Lets Power BI check every new or changed measure and calculated column with DAX queries. Columns first (each with
+ * the columns that passed before it), then all measures in one query with the columns that passed; only when that
+ * fails, measures again in rounds until no more pass, so a measure that uses one later in the call is not refused
+ * wrongly. Returns the rows Power BI did not accept and how many objects were checked.
+ */
+async function checkDax(client: UpstreamClient, workspaceId: string, datasetId: string, checks: DaxCheck[]): Promise<{ rejected: Set<number>; checked: number }> {
   const rejected = new Set<number>();
   // The last check per object wins: a later row may change the same measure again.
   const latest = new Map<string, DaxCheck>();
   for (const check of checks) latest.set(`${check.kind}:${check.table.toLowerCase()}:${check.name.toLowerCase()}`, check);
   const measures = [...latest.values()].filter(c => c.kind === 'measure');
   const columns = [...latest.values()].filter(c => c.kind === 'column');
-  let passed: DaxCheck[] = [];
-  if (measures.length > 0) {
-    if (await daxAccepted(client, workspaceId, datasetId, measureQuery(measures))) {
-      passed = measures;
-    } else {
-      for (const measure of measures) {
-        if (await daxAccepted(client, workspaceId, datasetId, measureQuery([...passed, measure]))) passed.push(measure);
-        else rejected.add(measure.index);
+  let queries = 0;
+  const accepted = async (query: string) => {
+    queries += 1;
+    return daxAccepted(client, workspaceId, datasetId, query);
+  };
+  const passedColumns: DaxCheck[] = [];
+  for (const column of columns) {
+    // A new column defined under its own name; an existing one is checked under another name and not reused.
+    if (await accepted(columnQuery(column, passedColumns.filter(c => c.checkName === undefined)))) passedColumns.push(column);
+    else rejected.add(column.index);
+  }
+  const usable = passedColumns.filter(c => c.checkName === undefined);
+  if (measures.length > 0 && !(await accepted(measureQuery(measures, usable)))) {
+    const passed: DaxCheck[] = [];
+    let open = [...measures];
+    let progress = true;
+    while (open.length > 0 && progress && queries < MAX_CHECK_QUERIES) {
+      progress = false;
+      for (const measure of [...open]) {
+        if (queries >= MAX_CHECK_QUERIES) break;
+        if (await accepted(measureQuery([...passed, measure], usable))) {
+          passed.push(measure);
+          open = open.filter(m => m !== measure);
+          progress = true;
+        }
       }
     }
+    for (const measure of open) rejected.add(measure.index);
   }
-  for (const column of columns) {
-    if (!(await daxAccepted(client, workspaceId, datasetId, columnQuery(column, passed)))) rejected.add(column.index);
-  }
-  return rejected;
+  return { rejected, checked: latest.size };
 }
-
 // ---- The tools ----
 
 function refused(rows: Array<{ index: number; reason: string }>): never {
@@ -1001,7 +1091,7 @@ export async function changeModel(
 ) {
   const definition = await readDefinition(client, input.workspaceId, input.datasetId);
   const before = protectedView(definition.model, new Set());
-  const state: ChangeState = { model: definition.model, checks: [], newTables: new Set(), notes: new Set() };
+  const state: ChangeState = { model: definition.model, checks: [], newTables: new Set(), notes: new Set(), renamed: [] };
   const applied: Applied[] = [];
   const problems: Array<{ index: number; reason: string }> = [];
   input.items.forEach((change, index) => {
@@ -1023,8 +1113,18 @@ export async function changeModel(
 
   let daxChecked = 0;
   if (input.checkDax !== false && state.checks.length > 0) {
-    const rejected = await checkDax(client, input.workspaceId, input.datasetId, state.checks);
-    daxChecked = state.checks.length;
+    // A new name from this call is not in the model Power BI checks against: those rows go in a call of their own.
+    const early = state.checks.filter(c => state.renamed.some(name => matches(bracketPattern(name), c.expression)));
+    if (early.length > 0) {
+      refused(
+        [...new Set(early.map(c => c.index))].sort((a, b) => a - b).map(index => ({
+          index,
+          reason: 'The expression uses a name given in the same call, which Power BI cannot check yet: rename in one call, then change the expression in the next.',
+        })),
+      );
+    }
+    const { rejected, checked } = await checkDax(client, input.workspaceId, input.datasetId, state.checks);
+    daxChecked = checked;
     if (rejected.size > 0) {
       refused(
         [...rejected].sort((a, b) => a - b).map(index => ({
@@ -1062,6 +1162,9 @@ export async function changeModel(
       return outcome('failed', reason ?? `Power BI refused the change (HTTP ${error.status}). Nothing was changed.`, error.status);
     }
     if (error instanceof FabricOperationError) return outcome('failed', reason ?? 'Power BI could not apply the changes. Nothing was changed.');
+    if (error instanceof FabricOperationUnconfirmedError) {
+      return outcome('unknown', 'Power BI accepted the changes, but how it ended could not be read; they may have been applied. Read the model with powerbi_model_definition before trying again.');
+    }
     if (error instanceof FabricOperationPendingError) {
       return outcome('unknown', 'Power BI had not finished applying the changes; they may still be applied. Read the model with powerbi_model_definition before trying again.');
     }
