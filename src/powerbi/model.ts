@@ -1181,6 +1181,8 @@ function applyChange(state: ChangeState, change: ModelChange, index: number): Ap
       if (items.length === 1) throw new Error('A calculation group keeps at least one item.');
       if (state.rowFilterDependencies.has(item)) throw new Error(ROW_FILTER_DEPENDENCY);
       calculationGroup.calculationItems = items.filter(i => i !== item);
+      // What uses the group now gets another item (or none) where it chose this one: check it like a changed item.
+      for (const rest of list(calculationGroup.calculationItems)) state.changed.set(rest, index);
       return { action: change.action, object: `'${String(group.name)}' ${String(item.name)}` };
     }
   }

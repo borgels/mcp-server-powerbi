@@ -494,6 +494,20 @@ describe('powerbi_change_model', () => {
       expect(texts(item.result).join(' ')).toContain('Row 0: A row-level security role depends on it');
       const gone = await change([{ action: 'delete_calculation_item', group: 'Mode', name: 'Upper' }], router({}, bim));
       expect(texts(gone.result).join(' ')).toContain('Row 0: A row-level security role depends on it');
+
+      // Deleting an item that narrows what a calculated column already in the model shows.
+      const narrowing = securedBim();
+      const tablesOf = (narrowing.model as { tables: Array<Record<string, unknown>> }).tables;
+      tablesOf.push({
+        name: 'Scope',
+        calculationGroup: { calculationItems: [{ name: 'Restrict', expression: 'CALCULATE(SELECTEDMEASURE(), Sales[Amount] < 0)', ordinal: 0 }, { name: 'All', expression: 'SELECTEDMEASURE()', ordinal: 1 }] },
+        columns: [{ name: 'Name', dataType: 'string', sourceColumn: 'Name' }],
+        partitions: [{ name: 'Scope', mode: 'import', source: { type: 'calculationGroup' } }],
+      });
+      (tablesOf.find(t => t.name === 'Budget')!.columns as Array<Record<string, unknown>>).push({ type: 'calculated', name: 'R', dataType: 'decimal', expression: 'CALCULATE([Revenue], Scope[Name] = "Restrict")' });
+      const removed = await change([{ action: 'delete_calculation_item', group: 'Scope', name: 'Restrict' }], router({}, narrowing));
+      expect(texts(removed.result).join(' ')).toContain("Row 0: With this change, the calculated column 'Budget'[R]");
+      expect(calls(removed.fetchImpl, '/updateDefinition')).toHaveLength(0);
     });
 
     it('sees a filtered table a column does not name, and table names in any script', async () => {
