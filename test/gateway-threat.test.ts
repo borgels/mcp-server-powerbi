@@ -1,4 +1,4 @@
-// The rest of the threat model (README, "Threat model"), through callTool: a key that is a number and pieces of it in
+// The rest of the threat model (docs/security.md, "Threat model"), through callTool: a key that is a number and pieces of it in
 // numbers, and an error while reading a successful body. Every result must still be valid JSON. Failures inside a
 // successful body and deep results do not reach a result here: every tool maps Power BI's answer into its fixed form.
 import { describe, expect, it, vi } from 'vitest';
