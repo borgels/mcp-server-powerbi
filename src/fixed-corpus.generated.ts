@@ -444,6 +444,7 @@ export const FIXED_CORPUS: readonly string[] = [
   "Power BI refused the refresh of single tables or partitions. That needs the model on a Premium, Premium Per User or Fabric capacity, and the table and partition names exactly as in the model. Leave out tables and type to refresh the whole model.",
   "Power BI returned the model definition without model.bim, so it cannot be read here.",
   "Power BI stopped the DAX query because it took too long (DAX error: timeout). Ask for less: add filters, or fewer columns and rows.",
+  "Power BI took too long to check this row's DAX (DAX error: timeout), so it was not checked and nothing was changed. Try again, or send fewer rows per call.",
   "Power BI's id for this refresh; follow it with powerbi_refresh_history.",
   "PowerBIReport or PaginatedReport.",
   "PowerbiHttpError",

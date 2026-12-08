@@ -1,6 +1,7 @@
 // Power BI's own tools against a stubbed REST API: the paths, the fixed forms, the DAX built from names and the limits.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { columnRef, daxErrorOfText, measureRef, QUERY_NOT_ACCEPTED, stringLiteral, summarizeDax } from '../src/powerbi/dax.js';
+import { classifyDaxError } from '../src/errors.js';
 import { BASE, gateway, stubFetch } from './helpers.js';
 import { createPowerbiGateway, type GatewayJsonObject } from '../src/gateway.js';
 
@@ -26,6 +27,46 @@ const rows = (list: Array<Record<string, unknown>>) => ({ results: [{ tables: [{
 function bodyOf(fetchImpl: ReturnType<typeof stubFetch>, index = 0): Record<string, unknown> {
   return JSON.parse(String((fetchImpl.mock.calls[index]?.[1] as RequestInit | undefined)?.body ?? 'null')) as Record<string, unknown>;
 }
+
+describe('kinds of DAX errors', () => {
+  const detail = (value: string) => ({ error: { code: 'DatasetExecuteQueriesError', 'pbi.error': { details: [{ code: 'DetailsMessage', detail: { type: 1, value } }] } } });
+
+  it('tells syntax, unknown names and timeouts apart, and leaves the rest as other', () => {
+    const cases: Array<[string, string, number?]> = [
+      ["Query (1, 12) The syntax for ')' is incorrect. (EVALUATE x)", 'syntax'],
+      ["Query (1, 30) Column 'Region' in table 'Customer' cannot be found or may not be used in this expression.", 'unknown_name'],
+      ["The column 'Region' specified in the 'SUMMARIZECOLUMNS' function was not found in the input table.", 'unknown_name'],
+      ["Query (1, 8) Failed to resolve name 'Sales2'. It is not a valid table, variable, or function name.", 'unknown_name'],
+      ["Query (1, 12) Cannot convert value 'abc' of type Text to type Number.", 'other'],
+      ['Query (2, 5) The expression refers to multiple columns. Multiple columns cannot be converted to a scalar value.', 'other'],
+      ['Query (1, 20) Too many arguments were passed to the SUM function. The maximum argument count for the function is 1.', 'other'],
+      ['Query (1, 30) A circular dependency was detected: x.', 'other'],
+      ['The query exceeded the time limit.', 'timeout'],
+      ['anything', 'timeout', 504],
+    ];
+    for (const [text, kind, status] of cases) expect(classifyDaxError(detail(text), status), text).toBe(kind);
+  });
+
+  it('is not led by the names of the model', () => {
+    expect(classifyDaxError(detail("Query (1, 30) Column 'Timeout Minutes' in table 'Calls' cannot be found."))).toBe('unknown_name');
+    expect(classifyDaxError(detail("A single value for column 'Unexpected Costs' in table 'Sales' cannot be determined."))).toBe('other');
+    expect(classifyDaxError(detail('Query (1, 1) The value of [Syntax Error Count] is not numeric.'))).toBe('other');
+  });
+});
+
+describe('the DAX check before a model change', () => {
+  it('can be turned off by the environment, and by a host policy, which ignores the environment', async () => {
+    const { daxCheckSkipped, resolveInstancePolicy, runInCallScope, validatePolicyConfig } = await import('../src/powerbi/policy.js');
+    expect(daxCheckSkipped()).toBe(false);
+    process.env.POWERBI_SKIP_DAX_CHECK = 'true';
+    expect(daxCheckSkipped()).toBe(true);
+    const hosted = resolveInstancePolicy({ enableWrites: true }, ['powerbi_change_model']);
+    expect(runInCallScope({ policy: hosted }, () => daxCheckSkipped())).toBe(false);
+    process.env.POWERBI_SKIP_DAX_CHECK = 'maybe';
+    expect(() => validatePolicyConfig(['powerbi_change_model'])).toThrow();
+    expect(() => resolveInstancePolicy({ skipDaxCheck: 'yes' as unknown as boolean }, [])).toThrow('skipDaxCheck must be a boolean');
+  });
+});
 
 describe('DAX built from names', () => {
   it('quotes table, column and measure names and string values, so no name can end the quote', () => {

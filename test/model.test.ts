@@ -201,6 +201,7 @@ describe('powerbi_change_model', () => {
 
     const asked = await change([{ action: 'create_measure', table: 'Sales', name: 'X', expression: '1' }], fetchImpl, { checkDax: false });
     expect(asked.result.isError).toBe(true);
+    expect(texts(asked.result).join(' ')).toContain('Invalid input');
     expect(calls(fetchImpl, '/updateDefinition')).toHaveLength(0);
 
     const hosted = createPowerbiGateway({
@@ -213,6 +214,13 @@ describe('powerbi_change_model', () => {
     const again = await hosted.callTool('change_model', { workspaceId: 'w1', datasetId: 'd1', items: [{ action: 'create_measure', table: 'Sales', name: 'X', expression: '1' }] });
     expect(again.isError, texts(again).join(' ')).toBeUndefined();
     expect(calls(fetchImpl, '/updateDefinition')).toHaveLength(1);
+  });
+
+  it('calls a check that took too long not checked, not wrong', async () => {
+    const fetchImpl = router({ [`POST ${QUERIES}`]: () => new Response(null, { status: 504 }) });
+    const { result } = await change([{ action: 'create_measure', table: 'Sales', name: 'Slow', expression: '[Revenue]' }], fetchImpl);
+    expect(texts(result).join(' ')).toContain('Row 0: Power BI took too long to check this row');
+    expect(calls(fetchImpl, '/updateDefinition')).toHaveLength(0);
   });
 
   it('says which kind of DAX error made Power BI refuse a row', async () => {

@@ -1586,7 +1586,11 @@ export async function changeModel(
         })),
         ...[...rejected].map(([index, kind]) => ({
           index,
-          reason: daxErrorSentence(kind, 'powerbi_model_definition lists the names.'),
+          // A check that took too long says nothing about the expression: the row was not checked.
+          reason:
+            kind === 'timeout'
+              ? 'Power BI took too long to check this row\'s DAX (DAX error: timeout), so it was not checked and nothing was changed. Try again, or send fewer rows per call.'
+              : daxErrorSentence(kind, 'powerbi_model_definition lists the names.'),
         })),
       ].sort((a, b) => a.index - b.index));
     }

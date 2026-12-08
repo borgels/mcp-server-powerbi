@@ -186,10 +186,15 @@ export function classifyDaxError(answer: unknown, status?: number): DaxErrorClas
     else if (value && typeof value === 'object') for (const entry of Object.values(value)) walk(entry, depth + 1);
   };
   walk(answer, 0);
-  const text = texts.join('\n');
-  if (status === 408 || status === 504 || /time ?out|timed out|time limit|took too long|query was cancelled|operation was cancell?ed/i.test(text)) return 'timeout';
-  if (/cannot be found|could not be found|can't be found|cannot find|does not exist|doesn't exist|not a valid table, variable,? or function|failed to resolve name|unknown (?:function|table|column|measure)|is not (?:a )?valid (?:column|table|measure)/i.test(text)) return 'unknown_name';
-  if (/syntax|unexpected|incorrect|query \(\d+, ?\d+\)|missing (?:a )?(?:closing|parenthes|bracket|comma)|expected/i.test(text)) return 'syntax';
+  // Names of the model stand in quotes or brackets, and the position in front ("Query (1, 12)"): neither may decide
+  // the kind, so a column named "Timeout Minutes" does not make an error a timeout.
+  const text = texts
+    .join('\n')
+    .replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"|\[(?:[^\]]|\]\])*\]/g, ' ')
+    .replace(/query \(\d+, ?\d+\)/gi, ' ');
+  if (status === 408 || status === 504 || /\btimed out\b|\btime ?out\b|\btime limit\b|took too long|query was cancell?ed|operation was cancell?ed/i.test(text)) return 'timeout';
+  if (/cannot be found|could not be found|can't be found|cannot find|was not found|does not exist|doesn't exist|not a valid table, variable,? or function|failed to resolve name|unknown (?:function|table|column|measure)/i.test(text)) return 'unknown_name';
+  if (/the syntax for\b.*\bis incorrect|syntax error|incorrect syntax|unexpected (?:token|end|character|eof)|is not a valid token|expected .*\b(?:but|instead)\b|missing (?:a )?(?:closing|parenthes|bracket)/i.test(text)) return 'syntax';
   return 'other';
 }
 
