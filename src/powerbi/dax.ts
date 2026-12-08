@@ -424,7 +424,8 @@ export async function modelColumns(client: UpstreamClient, input: { workspaceId?
     }];
   });
   const measuresListed = measures !== undefined;
-  const relationshipsListed = rels !== undefined;  for (const table of measuresByTable.keys()) if (!byTable.has(table)) byTable.set(table, []);
+  const relationshipsListed = rels !== undefined;
+  for (const table of measuresByTable.keys()) if (!byTable.has(table)) byTable.set(table, []);
   return {
     tables: [...byTable.entries()].map(([name, columns]) => ({ name, columns, measures: measuresByTable.get(name) ?? [] })),
     relationships,
