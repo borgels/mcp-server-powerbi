@@ -8,51 +8,5 @@
     "source": "github"
   },
   "version": "0.3.1",
-  "packages": [
-    {
-      "registryType": "npm",
-      "registryBaseUrl": "https://registry.npmjs.org",
-      "identifier": "mcp-server-powerbi",
-      "version": "0.3.1",
-      "runtimeHint": "npx",
-      "transport": {
-        "type": "stdio"
-      },
-      "environmentVariables": [
-        {
-          "name": "POWERBI_ACCESS_TOKEN",
-          "description": "A Microsoft Entra access token for the Power BI REST API, issued to one person (delegated).",
-          "isRequired": true,
-          "isSecret": true
-        },
-        {
-          "name": "POWERBI_BASE_URL",
-          "description": "Base URL of the Power BI REST API (default https://api.powerbi.com/v1.0/myorg).",
-          "isRequired": false,
-          "placeholder": "https://api.powerbi.com/v1.0/myorg"
-        },
-        {
-          "name": "POWERBI_ENABLE_WRITES",
-          "description": "Enable the write tools: powerbi_change_model (change a semantic model), powerbi_refresh_dataset (start a refresh) and powerbi_update_refresh_schedule (change the refresh schedule).",
-          "format": "boolean",
-          "default": "false"
-        },
-        {
-          "name": "POWERBI_SKIP_DAX_CHECK",
-          "description": "Change semantic models without first letting Power BI check new DAX with a query.",
-          "format": "boolean",
-          "default": "false"
-        },
-        {
-          "name": "POWERBI_DISABLED_TOOLS",
-          "description": "Comma-separated tool names to disable."
-        },
-        {
-          "name": "POWERBI_AUDIT_LOG",
-          "description": "Path of the JSONL audit log. Write tools refuse to run if it cannot be written.",
-          "format": "filepath"
-        }
-      ]
-    }
-  ]
+  "websiteUrl": "https://github.com/borgels/mcp-server-powerbi#quick-start"
 }
