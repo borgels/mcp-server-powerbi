@@ -17,8 +17,9 @@ release.
 
 The MCP server (stdio and HTTP transports) reads the access token only from
 the server environment and never accepts credentials as tool arguments. If you
-believe a token was exposed, revoke the person's sessions in Microsoft Entra ID;
-the token itself expires after about an hour.
+believe a token was exposed, revoke the person's sessions in Microsoft Entra ID.
+That stops new tokens; a token already issued stays valid until it expires,
+about an hour.
 
 ## Embedding the gateway
 
@@ -34,7 +35,10 @@ security model there:
   audit records with its own token only; nothing is kept in a process-wide
   registry.
 - **Policy from the host.** With `policy`, writes are off unless `enableWrites`
-  is true, tools can be disabled, and audit records go to the host's sink. A
+  is true, tools can be disabled, and audit records go to the host's sink.
+  Without `policy` an instance reads these settings from the process
+  environment, like the MCP server; the limits (timeouts, retries, sizes) always
+  come from the environment. A
   write tool does not run if its start record cannot be written. The DAX check
   before a model change can only be turned off by the host (`skipDaxCheck`),
   never by the caller of a tool.

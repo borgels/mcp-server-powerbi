@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.1
+
+Safer model changes, measures for readers, and the values before each change.
 
 - `powerbi_model_columns` lists measures (format string, folder, description, hidden; the DAX for people with write permission) and relationships too,
   through the `INFO.VIEW` functions over Execute Queries: someone who may only query a model now sees its measures,
@@ -12,7 +14,6 @@
   `itemLogFields` adds `table`, `name` and `group`.
 - Documentation: the README builds from source (the package is not on npm yet) and describes `powerbi_change_model`
   as a batch tool; server.json and .env.example name every write tool; SECURITY.md describes the gateway.
-
 - `powerbi_change_model` reads the model again just before writing and writes nothing when it changed since it was
   read, so a change made meanwhile (to the security roles above all) is not overwritten.
 - `powerbi_change_model` no longer widens row-level security indirectly: it refuses to change the expression of a

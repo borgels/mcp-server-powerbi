@@ -7,13 +7,13 @@
     "url": "https://github.com/borgels/mcp-server-powerbi",
     "source": "github"
   },
-  "version": "0.3.0",
+  "version": "0.3.1",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "mcp-server-powerbi",
-      "version": "0.3.0",
+      "version": "0.3.1",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
@@ -33,7 +33,7 @@
         },
         {
           "name": "POWERBI_ENABLE_WRITES",
-          "description": "Enable the write tools: powerbi_change_model (change a semantic model), powerbi_refresh_dataset (start a refresh) and powerbi_update_refresh_schedule.",
+          "description": "Enable the write tools: powerbi_change_model (change a semantic model), powerbi_refresh_dataset (start a refresh) and powerbi_update_refresh_schedule (change the refresh schedule).",
           "format": "boolean",
           "default": "false"
         },
