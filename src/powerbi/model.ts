@@ -876,8 +876,10 @@ function valuesOf(object: Raw, keys: readonly string[]): Record<string, Scalar> 
 const OBJECT_KEYS = ['expression', 'formatString', 'displayFolder', 'description', 'isHidden'] as const;
 
 /**
- * The object a row changes or deletes, and its values before the row, or undefined for a row that makes something new
- * (or names something that is not there: the row itself then says so). Read before the row is applied.
+ * The object a row changes or deletes, and its values before the row: for an update the fields the row gives, for a
+ * delete the whole object. Undefined for a row that makes something new (set_calculation_item on a new item gives
+ * `expression: null`, so it reads the same as an update) or names something that is not there (the row itself then
+ * says so). Read before the row is applied.
  */
 function beforeValues(model: Raw, change: ModelChange): Record<string, Scalar> | undefined {
   /** The fields an update row gives, as the object's own keys. */
@@ -888,7 +890,7 @@ function beforeValues(model: Raw, change: ModelChange): Record<string, Scalar> |
       const table = findTable(model, change.table);
       const measure = table ? findIn(list(table.measures), change.name) : undefined;
       if (!table || !measure) return undefined;
-      if (change.action === 'delete_measure') return { table: String(table.name), name: String(measure.name), ...valuesOf(measure, OBJECT_KEYS) };
+      if (change.action === 'delete_measure') return { table: String(table.name), name: String(measure.name), ...valuesOf(measure, OBJECT_KEYS), formatStringExpression: scalar(asObject(measure.formatStringDefinition).expression) };
       return {
         ...(change.newName !== undefined ? { name: String(measure.name) } : {}),
         ...(change.moveToTable !== undefined ? { table: String(table.name) } : {}),
@@ -900,7 +902,7 @@ function beforeValues(model: Raw, change: ModelChange): Record<string, Scalar> |
       const table = findTable(model, change.table);
       const column = table ? findIn(list(table.columns), change.name) : undefined;
       if (!table || !column) return undefined;
-      if (change.action === 'delete_calculated_column') return { table: String(table.name), name: String(column.name), dataType: scalar(column.dataType), ...valuesOf(column, OBJECT_KEYS) };
+      if (change.action === 'delete_calculated_column') return { table: String(table.name), name: String(column.name), dataType: scalar(column.dataType), ...valuesOf(column, [...OBJECT_KEYS, 'summarizeBy', 'dataCategory', 'sortByColumn']) };
       return {
         ...(change.newName !== undefined ? { name: String(column.name) } : {}),
         ...valuesOf(column, given([...OBJECT_KEYS, 'summarizeBy', 'dataCategory', 'sortByColumn'])),
@@ -914,16 +916,22 @@ function beforeValues(model: Raw, change: ModelChange): Record<string, Scalar> |
     case 'delete_relationship': {
       const relationship = findRelationship(model, change);
       if (!relationship) return undefined;
-      return {
+      const all = {
         crossFilteringBehavior: typeof relationship.crossFilteringBehavior === 'string' ? relationship.crossFilteringBehavior : 'oneDirection',
         isActive: relationship.isActive !== false,
+      };
+      if (change.action === 'update_relationship') return Object.fromEntries(Object.entries(all).filter(([key]) => (change as Record<string, unknown>)[key] !== undefined));
+      return {
+        ...all,
+        fromCardinality: typeof relationship.fromCardinality === 'string' ? relationship.fromCardinality : 'many',
+        toCardinality: typeof relationship.toCardinality === 'string' ? relationship.toCardinality : 'one',
       };
     }
     case 'delete_hierarchy': {
       const table = findTable(model, change.table);
       const hierarchy = table ? findIn(list(table.hierarchies), change.name) : undefined;
       if (!hierarchy) return undefined;
-      return { name: String(hierarchy.name), levels: list(hierarchy.levels).map(l => `${String(l.name)}: ${String(l.column)}`).join('; '), ...valuesOf(hierarchy, ['displayFolder', 'description', 'isHidden']) };
+      return { table: String(table!.name), name: String(hierarchy.name), levels: list(hierarchy.levels).map(l => `${String(l.name)}: ${String(l.column)}`).join('; '), ...valuesOf(hierarchy, ['displayFolder', 'description', 'isHidden']) };
     }
     case 'set_calculation_item':
     case 'delete_calculation_item': {
