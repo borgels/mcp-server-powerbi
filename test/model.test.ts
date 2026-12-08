@@ -192,16 +192,57 @@ describe('powerbi_change_model', () => {
     expect(calls(fetchImpl, '/updateDefinition')).toHaveLength(0);
   });
 
-  it('stops when the DAX check cannot run, unless checkDax is false', async () => {
+  it('stops when the DAX check cannot run; only the host can turn the check off, never the caller', async () => {
     const fetchImpl = router({ [`POST ${QUERIES}`]: () => new Response(null, { status: 403 }) });
     const { result } = await change([{ action: 'create_measure', table: 'Sales', name: 'X', expression: '1' }], fetchImpl);
     expect(result.isError).toBe(true);
-    expect(texts(result).join(' ')).toContain('checkDax');
+    expect(texts(result).join(' ')).toContain('only the host');
     expect(calls(fetchImpl, '/updateDefinition')).toHaveLength(0);
 
-    const again = await change([{ action: 'create_measure', table: 'Sales', name: 'X', expression: '1' }], fetchImpl, { checkDax: false });
-    expect(again.result.isError, texts(again.result).join(' ')).toBeUndefined();
+    const asked = await change([{ action: 'create_measure', table: 'Sales', name: 'X', expression: '1' }], fetchImpl, { checkDax: false });
+    expect(asked.result.isError).toBe(true);
+    expect(texts(asked.result).join(' ')).toContain('Invalid input');
+    expect(calls(fetchImpl, '/updateDefinition')).toHaveLength(0);
+
+    const hosted = createPowerbiGateway({
+      accessToken: 'tttt-mmmm-oooo-dddd-1',
+      baseUrl: BASE,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      policy: { enableWrites: true, skipDaxCheck: true },
+      sleep: async () => undefined,
+    });
+    const again = await hosted.callTool('change_model', { workspaceId: 'w1', datasetId: 'd1', items: [{ action: 'create_measure', table: 'Sales', name: 'X', expression: '1' }] });
+    expect(again.isError, texts(again).join(' ')).toBeUndefined();
     expect(calls(fetchImpl, '/updateDefinition')).toHaveLength(1);
+  });
+
+  it('calls a check that took too long not checked, not wrong', async () => {
+    const fetchImpl = router({ [`POST ${QUERIES}`]: () => new Response(null, { status: 504 }) });
+    const { result } = await change([{ action: 'create_measure', table: 'Sales', name: 'Slow', expression: '[Revenue]' }], fetchImpl);
+    expect(texts(result).join(' ')).toContain('Row 0: Power BI took too long to check this row');
+    expect(calls(fetchImpl, '/updateDefinition')).toHaveLength(0);
+  });
+
+  it('says which kind of DAX error made Power BI refuse a row', async () => {
+    const fetchImpl = router({
+      [`POST ${QUERIES}`]: (_url, init) => {
+        const query = String(init.body);
+        if (query.includes('Typo')) return Response.json({ error: { 'pbi.error': { details: [{ detail: { value: "The syntax for 'Hidden' is incorrect." } }] } } }, { status: 400 });
+        if (query.includes('Ghost')) return Response.json({ error: { 'pbi.error': { details: [{ detail: { value: "Column 'Hidden' cannot be found." } }] } } }, { status: 400 });
+        return ok();
+      },
+    });
+    const { result } = await change(
+      [
+        { action: 'create_measure', table: 'Sales', name: 'Typo', expression: 'SUM(Sales[Amount]' },
+        { action: 'create_measure', table: 'Sales', name: 'Ghost', expression: 'SUM(Sales[Nope])' },
+      ],
+      fetchImpl,
+    );
+    const text = texts(result).join(' ');
+    expect(text).toContain('Row 0: The DAX has a syntax error (DAX error: syntax)');
+    expect(text).toContain('Row 1: The DAX names a table, column, measure or function that is not in the model (DAX error: unknown name)');
+    expect(text).not.toContain('Hidden');
   });
 
   it('creates a calculation group, relationships, hierarchies and translations in one write', async () => {

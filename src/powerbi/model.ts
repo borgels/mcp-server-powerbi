@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod/v4';
 import { batchItems, batchOutputShape, BatchRefusedError, type BatchOutcome } from '../batch.js';
 import { encodePathParam } from '../path-params.js';
-import { PowerbiHttpError } from '../errors.js';
+import { classifyDaxError, daxErrorSentence, PowerbiHttpError, type DaxErrorClass } from '../errors.js';
+import { daxCheckSkipped } from './policy.js';
 import { FabricOperationError, FabricOperationPendingError, FabricOperationUnconfirmedError, type UpstreamClient } from './client.js';
 import { asObject, datasetPath } from './resources.js';
 
@@ -185,10 +186,6 @@ export type ModelChange = z.infer<typeof modelChangeSchema>;
 
 export const changeModelInputShape = {
   items: batchItems(modelChangeSchema, MAX_MODEL_CHANGES),
-  checkDax: z
-    .boolean()
-    .optional()
-    .describe('Check every new or changed measure and calculated column with a DAX query before writing (default true). Turn off only when the check cannot run.'),
 };
 
 export const changeModelOutputShape = {
@@ -1360,7 +1357,8 @@ function measureRef(table: string, name: string): string {
   return `'${escapeQuote(table)}'[${escapeBracket(name)}]`;
 }
 
-async function daxAccepted(client: UpstreamClient, workspaceId: string, datasetId: string, query: string): Promise<boolean> {
+/** Runs a check query: null when Power BI accepted it, else the kind of DAX error. */
+async function daxVerdict(client: UpstreamClient, workspaceId: string, datasetId: string, query: string): Promise<DaxErrorClass | null> {
   try {
     const answer = asObject(
       await client.executeQueries(`${datasetPath(workspaceId, datasetId)}/executeQueries`, {
@@ -1369,11 +1367,13 @@ async function daxAccepted(client: UpstreamClient, workspaceId: string, datasetI
       }),
     );
     const first = Array.isArray(answer.results) ? asObject(answer.results[0]) : {};
-    return answer.error === undefined && first.error === undefined && Array.isArray(answer.results);
+    if (answer.error === undefined && first.error === undefined && Array.isArray(answer.results)) return null;
+    return classifyDaxError([answer.error, first.error]);
   } catch (error) {
-    if (error instanceof PowerbiHttpError && error.status === 400) return false;
+    if (error instanceof PowerbiHttpError && error.status === 400) return error.daxError ?? 'other';
+    if (error instanceof PowerbiHttpError && error.daxError === 'timeout') return 'timeout';
     throw Object.assign(error as Error, {
-      message: `The DAX check could not run, so nothing was changed. It needs Build permission on the model and the tenant setting that allows DAX queries through the API; set checkDax to false to change without the check. ${(error as Error).message}`,
+      message: `The DAX check could not run, so nothing was changed. It needs Build permission on the model and the tenant setting that allows DAX queries through the API (only the host that runs this server can turn the check off). ${(error as Error).message}`,
     });
   }
 }
@@ -1408,8 +1408,8 @@ const MAX_CHECK_QUERIES = 60;
  * fails, measures again in rounds until no more pass, so a measure that uses one later in the call is not refused
  * wrongly. Returns the rows Power BI did not accept and how many objects were checked.
  */
-async function checkDax(client: UpstreamClient, workspaceId: string, datasetId: string, checks: DaxCheck[]): Promise<{ rejected: Set<number>; unchecked: Set<number>; checked: number }> {
-  const rejected = new Set<number>();
+async function checkDax(client: UpstreamClient, workspaceId: string, datasetId: string, checks: DaxCheck[]): Promise<{ rejected: Map<number, DaxErrorClass>; unchecked: Set<number>; checked: number }> {
+  const rejected = new Map<number, DaxErrorClass>();
   const unchecked = new Set<number>();
   // The last check per object wins: a later row may change the same measure again.
   const latest = new Map<string, DaxCheck>();
@@ -1417,9 +1417,13 @@ async function checkDax(client: UpstreamClient, workspaceId: string, datasetId: 
   const measures = [...latest.values()].filter(c => c.kind === 'measure');
   const columns = [...latest.values()].filter(c => c.kind === 'column');
   let queries = 0;
+  // The kind of error of the last query that failed: what a row refused after it is told.
+  let lastError: DaxErrorClass = 'other';
   const accepted = async (query: string) => {
     queries += 1;
-    return daxAccepted(client, workspaceId, datasetId, query);
+    const verdict = await daxVerdict(client, workspaceId, datasetId, query);
+    if (verdict !== null) lastError = verdict;
+    return verdict === null;
   };
   const passedColumns: DaxCheck[] = [];
   for (const column of columns) {
@@ -1429,12 +1433,13 @@ async function checkDax(client: UpstreamClient, workspaceId: string, datasetId: 
     const earlier = passedColumns.filter(c => c.checkName === undefined);
     const ok = (measures.length > 0 && (await accepted(columnQuery(column, earlier, measures)))) || (await accepted(columnQuery(column, earlier)));
     if (ok) passedColumns.push(column);
-    else rejected.add(column.index);
+    else rejected.set(column.index, lastError);
   }
   const usable = passedColumns.filter(c => c.checkName === undefined);
   if (measures.length > 0 && !(await accepted(measureQuery(measures, usable)))) {
     const passed: DaxCheck[] = [];
     let open = [...measures];
+    const lastErrors = new Map<DaxCheck, DaxErrorClass>();
     let progress = true;
     while (open.length > 0 && progress && queries < MAX_CHECK_QUERIES) {
       progress = false;
@@ -1444,11 +1449,16 @@ async function checkDax(client: UpstreamClient, workspaceId: string, datasetId: 
           passed.push(measure);
           open = open.filter(m => m !== measure);
           progress = true;
+        } else {
+          lastErrors.set(measure, lastError);
         }
       }
     }
     // Rounds without progress mean Power BI refused them; a stop at the limit means some were never checked.
-    for (const measure of open) (progress ? unchecked : rejected).add(measure.index);
+    for (const measure of open) {
+      if (progress) unchecked.add(measure.index);
+      else rejected.set(measure.index, lastErrors.get(measure) ?? 'other');
+    }
   }
   return { rejected, unchecked, checked: latest.size };
 }
@@ -1503,7 +1513,7 @@ async function unchangedSinceRead(client: UpstreamClient, workspaceId: string, d
 
 export async function changeModel(
   client: UpstreamClient,
-  input: { workspaceId: string; datasetId: string; items: ModelChange[]; checkDax?: boolean },
+  input: { workspaceId: string; datasetId: string; items: ModelChange[] },
 ) {
   const definition = await readDefinition(client, input.workspaceId, input.datasetId);
   const asRead = definitionFingerprint(definition);
@@ -1554,7 +1564,8 @@ export async function changeModel(
   }
 
   let daxChecked = 0;
-  if (input.checkDax !== false && state.checks.length > 0) {
+  // Only the host may turn the check off (POWERBI_SKIP_DAX_CHECK or the instance policy), never the caller.
+  if (!daxCheckSkipped() && state.checks.length > 0) {
     // A new name from this call is not in the model Power BI checks against: those rows go in a call of their own.
     const early = state.checks.filter(c => state.renamed.some(name => matches(bracketPattern(name), c.expression)));
     if (early.length > 0) {
@@ -1573,9 +1584,13 @@ export async function changeModel(
           index,
           reason: 'The DAX check stopped before this row was checked, because many rows depend on each other: send fewer rows per call.',
         })),
-        ...[...rejected].map(index => ({
+        ...[...rejected].map(([index, kind]) => ({
           index,
-          reason: 'Power BI did not accept the DAX expression. Check the table, column and measure names (powerbi_model_definition lists them) and the syntax.',
+          // A check that took too long says nothing about the expression: the row was not checked.
+          reason:
+            kind === 'timeout'
+              ? 'Power BI took too long to check this row\'s DAX (DAX error: timeout), so it was not checked and nothing was changed. Try again, or send fewer rows per call.'
+              : daxErrorSentence(kind, 'powerbi_model_definition lists the names.'),
         })),
       ].sort((a, b) => a.index - b.index));
     }

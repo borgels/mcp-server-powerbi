@@ -170,6 +170,48 @@ const STATUS_HINTS: Record<number, string> = {
   429: 'Power BI is throttling requests (a DAX query allows 120 per minute per person; a refresh has a daily limit per model). Wait and retry later.',
 };
 
+/** The kinds of DAX errors a caller is told about. */
+export type DaxErrorClass = 'syntax' | 'unknown_name' | 'timeout' | 'other';
+
+/**
+ * The kind of a DAX error, from Power BI's error answer (an Execute Queries error body, or the `error` of a result).
+ * Only the kind is kept: the vendor's text names objects of the model and is never passed on.
+ */
+export function classifyDaxError(answer: unknown, status?: number): DaxErrorClass {
+  const texts: string[] = [];
+  const walk = (value: unknown, depth: number) => {
+    if (depth > 8 || texts.length > 50) return;
+    if (typeof value === 'string') texts.push(value);
+    else if (Array.isArray(value)) for (const entry of value) walk(entry, depth + 1);
+    else if (value && typeof value === 'object') for (const entry of Object.values(value)) walk(entry, depth + 1);
+  };
+  walk(answer, 0);
+  // Names of the model stand in quotes or brackets, and the position in front ("Query (1, 12)"): neither may decide
+  // the kind, so a column named "Timeout Minutes" does not make an error a timeout.
+  const text = texts
+    .join('\n')
+    .replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"|\[(?:[^\]]|\]\])*\]/g, ' ')
+    .replace(/query \(\d+, ?\d+\)/gi, ' ');
+  if (status === 408 || status === 504 || /\btimed out\b|\btime ?out\b|\btime limit\b|took too long|query was cancell?ed|operation was cancell?ed/i.test(text)) return 'timeout';
+  if (/cannot be found|could not be found|can't be found|cannot find|was not found|does not exist|doesn't exist|not a valid table, variable,? or function|failed to resolve name|unknown (?:function|table|column|measure)/i.test(text)) return 'unknown_name';
+  if (/the syntax for\b.*\bis incorrect|syntax error|incorrect syntax|unexpected (?:token|end|character|eof)|is not a valid token|expected .*\b(?:but|instead)\b|missing (?:a )?(?:closing|parenthes|bracket)/i.test(text)) return 'syntax';
+  return 'other';
+}
+
+/** Our sentence per kind of DAX error, with the kind named so a caller can act on it. `names` says where names are listed. */
+export function daxErrorSentence(kind: DaxErrorClass, names: string): string {
+  switch (kind) {
+    case 'syntax':
+      return 'The DAX has a syntax error (DAX error: syntax). Check brackets, commas, quotes and function names.';
+    case 'unknown_name':
+      return `The DAX names a table, column, measure or function that is not in the model (DAX error: unknown name). ${names}`;
+    case 'timeout':
+      return 'Power BI stopped the DAX query because it took too long (DAX error: timeout). Ask for less: add filters, or fewer columns and rows.';
+    default:
+      return `Power BI did not accept the DAX (DAX error: other). Check the names (${names.replace(/\.$/, '')}) and the syntax.`;
+  }
+}
+
 /**
  * An HTTP error from the upstream API. It keeps the status, the parsed
  * Retry-After and the vendor's request id (only in the form such ids have,
@@ -187,10 +229,13 @@ export class PowerbiHttpError extends Error {
    * explain the failure in its own words. Never any other code, and never in the message.
    */
   readonly code?: string;
+  /** For a DAX query Power BI refused: the kind of error, from a fixed list of ours (classifyDaxError). */
+  readonly daxError?: DaxErrorClass;
 
-  constructor(input: { status: number; url: string; retryAfter?: string; requestId?: string; code?: string }) {
+  constructor(input: { status: number; url: string; retryAfter?: string; requestId?: string; code?: string; daxError?: DaxErrorClass }) {
     super(httpErrorMessage(input.status, input.retryAfter));
     if (input.code !== undefined) this.code = input.code;
+    if (input.daxError !== undefined) this.daxError = input.daxError;
     this.name = 'PowerbiHttpError';
     this.status = input.status;
     this.url = describeUrl(input.url);

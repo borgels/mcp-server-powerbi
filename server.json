@@ -38,6 +38,12 @@
           "default": "false"
         },
         {
+          "name": "POWERBI_SKIP_DAX_CHECK",
+          "description": "Change semantic models without first letting Power BI check new DAX with a query.",
+          "format": "boolean",
+          "default": "false"
+        },
+        {
           "name": "POWERBI_DISABLED_TOOLS",
           "description": "Comma-separated tool names to disable."
         },
