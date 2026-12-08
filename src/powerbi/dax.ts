@@ -302,7 +302,7 @@ export const modelColumnsOutputShape = {
         .array(
           z.strictObject({
             name: z.string(),
-            expression: z.string().nullable().describe('The DAX of the measure.'),
+            expression: z.string().nullable().describe('The DAX of the measure; Power BI gives it only to people who may change the model.'),
             formatString: z.string().nullable(),
             displayFolder: z.string().nullable(),
             description: z.string().nullable(),

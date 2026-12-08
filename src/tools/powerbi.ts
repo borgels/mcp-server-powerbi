@@ -293,7 +293,7 @@ export const POWERBI_TOOLS: ToolDefinition[] = [
     name: 'powerbi_model_columns',
     title: 'Model tables, columns and measures (Power BI)',
     description:
-      'List the tables, columns, measures (with their DAX, format and folder) and relationships of a semantic model, to write a DAX query or a summary. Needs only permission to query the model, not to change it. measuresListed is false when Power BI does not list measures for the model: then use the names shown in the report.',
+      'List the tables, columns, measures (format, folder, description; the DAX only for people who may change the model) and relationships of a semantic model, to write a DAX query or a summary. Needs only permission to query the model, not to change it. measuresListed is false when Power BI does not list measures for the model: then use the names shown in the report.',
     inputShape: { workspaceId: workspaceIdInput, datasetId: datasetIdInput },
     outputShape: modelColumnsOutputShape,
     annotations: READ_TOOL_ANNOTATIONS,

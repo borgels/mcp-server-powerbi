@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `powerbi_model_columns` lists measures (DAX, format string, folder, description, hidden) and relationships too,
+- `powerbi_model_columns` lists measures (format string, folder, description, hidden; the DAX for people with write permission) and relationships too,
   through the `INFO.VIEW` functions over Execute Queries: someone who may only query a model now sees its measures,
   without permission to change it. `measuresListed` says when Power BI did not offer them.
 

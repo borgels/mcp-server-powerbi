@@ -21,7 +21,7 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server for [Microsof
 | `powerbi_list_datasets` | Semantic models (datasets) in a workspace: owner, refreshable, row-level security. |
 | `powerbi_get_dataset` | One semantic model. |
 | `powerbi_find` | Find reports and models by name across the person's workspaces (at most 200 searched; the answer says whether all were). |
-| `powerbi_model_columns` | Tables, columns, measures (with DAX, format string, folder, description) and relationships of a model, with permission to query it only (`COLUMNSTATISTICS()` and the `INFO.VIEW` functions; `measuresListed` is false when Power BI does not offer them). |
+| `powerbi_model_columns` | Tables, columns, measures (format string, folder, description; their DAX only for people with write permission on the model, as Power BI decides) and relationships of a model, with permission to query it only (`COLUMNSTATISTICS()` and the `INFO.VIEW` functions; `measuresListed` is false when Power BI does not offer them). |
 | `powerbi_summarize` | Measures grouped by columns, filtered by values or a date range, optionally the top N. Built from names, never from DAX text. |
 | `powerbi_chart_data` | Measures shaped for a chart or a map: typed fields, countries with ISO codes, time series with every period, hierarchy subtotals, top N plus "Other", previous period or year, measure against measure. |
 | `powerbi_query` *(broad)* | One DAX query (`EVALUATE ...`) through Execute Queries. |
