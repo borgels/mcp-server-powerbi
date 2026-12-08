@@ -162,7 +162,7 @@ function applyPatterns(value: string, patterns: readonly RegExp[]): string {
  * Refresh Dataset). Never the vendor's text.
  */
 const STATUS_HINTS: Record<number, string> = {
-  400: 'The request was not accepted. For a DAX query: check the table, column and measure names (powerbi_model_columns lists the columns) and the DAX syntax, and keep to one EVALUATE.',
+  400: 'The request was not accepted. For a DAX query: check the table, column and measure names (powerbi_model_columns lists the columns and measures) and the DAX syntax, and keep to one EVALUATE.',
   401: 'The access to Power BI has expired or is not valid. The person must sign in to Power BI again.',
   403: 'The person has no access to this in Power BI. A DAX query needs Read and Build permission on the semantic model, and the tenant setting "Dataset Execute Queries REST API" must be on. Retrying will not help.',
   404: 'Not found, or the person has no access to it in Power BI. Check the ids (powerbi_find or the list tools give them).',

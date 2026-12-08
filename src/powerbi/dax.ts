@@ -33,9 +33,9 @@ export const summarizeOutputShape = {
 
 /** The fixed text for a query Power BI did not accept, of no kind we tell apart. Never Power BI's own text. */
 export const QUERY_NOT_ACCEPTED =
-  'Power BI did not accept the DAX query. Check the table, column and measure names (powerbi_model_columns lists the columns) and the DAX syntax.';
+  'Power BI did not accept the DAX query. Check the table, column and measure names (powerbi_model_columns lists the columns and measures) and the DAX syntax.';
 
-const QUERY_NAMES = 'powerbi_model_columns lists the columns, powerbi_model_definition the measures.';
+const QUERY_NAMES = 'powerbi_model_columns lists the columns and measures.';
 
 /** Our text for a DAX query Power BI refused, by the kind of error: it says the kind as `(DAX error: <kind>)`. */
 export function queryNotAccepted(kind: DaxErrorClass): string {
@@ -298,9 +298,66 @@ export const modelColumnsOutputShape = {
     z.strictObject({
       name: z.string(),
       columns: z.array(z.string()),
+      measures: z
+        .array(
+          z.strictObject({
+            name: z.string(),
+            expression: z.string().nullable().describe('The DAX of the measure; Power BI gives it only to people who may change the model.'),
+            formatString: z.string().nullable(),
+            displayFolder: z.string().nullable(),
+            description: z.string().nullable(),
+            isHidden: z.boolean(),
+          }),
+        )
+        .describe('The measures of the table, for powerbi_summarize and DAX queries.'),
     }),
   ),
+  relationships: z
+    .array(
+      z.strictObject({
+        fromTable: z.string(),
+        fromColumn: z.string(),
+        fromCardinality: z.string().nullable().describe('one or many, as Power BI gives it.'),
+        toTable: z.string(),
+        toColumn: z.string(),
+        toCardinality: z.string().nullable(),
+        crossFilteringBehavior: z.string().nullable().describe('Which way a filter flows, as Power BI gives it.'),
+        isActive: z.boolean(),
+      }),
+    )
+    .describe('How the tables are related.'),
+  measuresListed: z.boolean().describe('False when Power BI did not list the measures for this person and model.'),
+  relationshipsListed: z.boolean().describe('False when Power BI did not list the relationships for this person and model.'),
 };
+
+/** The DAX for the model's measures and relationships: INFO.VIEW functions, which anyone who may query the model can run. */
+export const MODEL_MEASURES_DAX = 'EVALUATE INFO.VIEW.MEASURES()';
+export const MODEL_RELATIONSHIPS_DAX = 'EVALUATE INFO.VIEW.RELATIONSHIPS()';
+
+/** A value from a row of an INFO.VIEW table, by the first column name present (Power BI writes them as `[Name]`). */
+function field(row: Cell[], columns: string[], ...names: string[]): Cell {
+  for (const name of names) {
+    const index = columns.findIndex(c => c === `[${name}]` || c.toLowerCase() === `[${name.toLowerCase()}]`);
+    if (index >= 0) return row[index] ?? null;
+  }
+  return null;
+}
+
+const textOrNull = (value: Cell) => (typeof value === 'string' && value !== '' ? value : null);
+
+/**
+ * An INFO.VIEW table, or undefined when Power BI did not accept the query (the function is not offered for this model,
+ * or not to this person). A timeout or any other failure (throttling, access to the model) is the answer.
+ */
+async function optionalTable(client: UpstreamClient, input: { workspaceId?: string; datasetId: string }, dax: string) {
+  try {
+    return tableOf(await execute(client, input.workspaceId, input.datasetId, dax), 100_000);
+  } catch (error) {
+    const kind = error instanceof PowerbiHttpError ? (error.status === 400 ? (error.daxError ?? 'other') : undefined) : error instanceof Error ? daxErrorOfText(error.message) : undefined;
+    if (kind === undefined || kind === 'timeout') throw error;
+    return undefined;
+  }
+}
 
 /** The DAX for the model's columns. COLUMNSTATISTICS() lists tables and columns; it does not list measures. */
 export const MODEL_COLUMNS_DAX = 'EVALUATE COLUMNSTATISTICS()';
@@ -323,5 +380,56 @@ export async function modelColumns(client: UpstreamClient, input: { workspaceId?
       byTable.set(tableName, list);
     }
   }
-  return { tables: [...byTable.entries()].map(([name, columns]) => ({ name, columns })) };
+  // Measures and relationships through INFO.VIEW: readable by anyone who may query the model, no permission to change
+  // it needed. A model or engine without them still gets its tables and columns.
+  type Measure = { name: string; expression: string | null; formatString: string | null; displayFolder: string | null; description: string | null; isHidden: boolean };
+  const measuresByTable = new Map<string, Measure[]>();
+  // Both run at once; each is optional on its own, so a refused relationships query keeps the measures.
+  const [measures, rels] = await Promise.all([
+    optionalTable(client, input, MODEL_MEASURES_DAX),
+    optionalTable(client, input, MODEL_RELATIONSHIPS_DAX),
+  ]);
+  for (const row of measures?.rows ?? []) {
+    const columns = measures!.columns;
+    const table = field(row, columns, 'Table', 'TableName');
+    const name = field(row, columns, 'Name');
+    if (typeof table !== 'string' || typeof name !== 'string') continue;
+    const list = measuresByTable.get(table) ?? [];
+    list.push({
+      name,
+      expression: textOrNull(field(row, columns, 'Expression')),
+      formatString: textOrNull(field(row, columns, 'FormatString')),
+      displayFolder: textOrNull(field(row, columns, 'DisplayFolder')),
+      description: textOrNull(field(row, columns, 'Description')),
+      isHidden: field(row, columns, 'IsHidden') === true,
+    });
+    measuresByTable.set(table, list);
+  }
+  const relationships = (rels?.rows ?? []).flatMap(row => {
+    const columns = rels!.columns;
+    const fromTable = field(row, columns, 'FromTable', 'FromTableName');
+    const fromColumn = field(row, columns, 'FromColumn', 'FromColumnName');
+    const toTable = field(row, columns, 'ToTable', 'ToTableName');
+    const toColumn = field(row, columns, 'ToColumn', 'ToColumnName');
+    if ([fromTable, fromColumn, toTable, toColumn].some(v => typeof v !== 'string')) return [];
+    return [{
+      fromTable: fromTable as string,
+      fromColumn: fromColumn as string,
+      fromCardinality: textOrNull(field(row, columns, 'FromCardinality')),
+      toTable: toTable as string,
+      toColumn: toColumn as string,
+      toCardinality: textOrNull(field(row, columns, 'ToCardinality')),
+      crossFilteringBehavior: textOrNull(field(row, columns, 'CrossFilteringBehavior')),
+      isActive: field(row, columns, 'IsActive') !== false,
+    }];
+  });
+  const measuresListed = measures !== undefined;
+  const relationshipsListed = rels !== undefined;
+  for (const table of measuresByTable.keys()) if (!byTable.has(table)) byTable.set(table, []);
+  return {
+    tables: [...byTable.entries()].map(([name, columns]) => ({ name, columns, measures: measuresByTable.get(name) ?? [] })),
+    relationships,
+    measuresListed,
+    relationshipsListed,
+  };
 }
