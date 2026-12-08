@@ -3,6 +3,7 @@ import { z } from 'zod/v4';
 import {
   READ_TOOL_ANNOTATIONS,
   REFRESH_TOOL_ANNOTATIONS,
+  SCHEDULE_TOOL_ANNOTATIONS,
   UNTRUSTED_CONTENT_NOTE,
   UNTRUSTED_RESULT_NOTE,
   WRITE_TOOL_ANNOTATIONS,
@@ -49,13 +50,29 @@ import {
   refreshSchedule,
   refreshScheduleOutputShape,
   startRefresh,
+  startRefreshInputShape,
   startRefreshOutputShape,
+  updateRefreshSchedule,
+  updateScheduleInputShape,
 } from '../powerbi/refresh.js';
+import {
+  changeModel,
+  changeModelInputShape,
+  changeModelOutputShape,
+  MAX_MODEL_CHANGES,
+  modelDefinition,
+  modelDefinitionInputShape,
+  modelDefinitionOutputShape,
+} from '../powerbi/model.js';
 import { batchChangedNothing, batchSummary, type BatchOutcome } from '../batch.js';
 import { checkInputPolicy, checkToolPolicy, isToolDisabled, redactInScope, runInCallScope, validatePolicyConfig } from '../powerbi/policy.js';
 
 
-type ToolAnnotations = typeof READ_TOOL_ANNOTATIONS | typeof WRITE_TOOL_ANNOTATIONS | typeof REFRESH_TOOL_ANNOTATIONS;
+type ToolAnnotations =
+  | typeof READ_TOOL_ANNOTATIONS
+  | typeof WRITE_TOOL_ANNOTATIONS
+  | typeof REFRESH_TOOL_ANNOTATIONS
+  | typeof SCHEDULE_TOOL_ANNOTATIONS;
 
 /**
  * One upstream request a tool may make: `read` or `write`, the HTTP method
@@ -67,6 +84,8 @@ export interface UpstreamOperation {
   access: 'read' | 'write';
   method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
   path: string;
+  /** The API the path is on: the Power BI REST API (default) or the Fabric REST API (https://api.fabric.microsoft.com/v1). */
+  api?: 'fabric';
 }
 
 /** A client that carries the redactor of its instance (PowerbiClient does). */
@@ -151,6 +170,18 @@ const maxRowsInput = z
 const EXECUTE_QUERIES: readonly UpstreamOperation[] = [
   { access: 'read', method: 'POST', path: '/groups/{workspaceId}/datasets/{datasetId}/executeQueries' },
   { access: 'read', method: 'POST', path: '/datasets/{datasetId}/executeQueries' },
+];
+
+/** A model's workspace, required where the Fabric REST API is used: it has no "My workspace" shortcut. */
+const modelWorkspaceIdInput = idSchema('workspaceId').describe(
+  'Workspace id (a GUID) of the semantic model, as powerbi_list_workspaces or powerbi_find gives it.',
+);
+
+/** Reading a model definition through the Fabric REST API: the request, and polling a long-running one. */
+const GET_DEFINITION: readonly UpstreamOperation[] = [
+  { access: 'read', method: 'POST', path: '/workspaces/{workspaceId}/semanticModels/{datasetId}/getDefinition', api: 'fabric' },
+  { access: 'read', method: 'GET', path: '/operations/{operationId}', api: 'fabric' },
+  { access: 'read', method: 'GET', path: '/operations/{operationId}/result', api: 'fabric' },
 ];
 
 export const POWERBI_TOOLS: ToolDefinition[] = [
@@ -354,8 +385,8 @@ export const POWERBI_TOOLS: ToolDefinition[] = [
     name: 'powerbi_refresh_dataset',
     title: 'Refresh a semantic model (Power BI)',
     description:
-      'Start a refresh of a semantic model now, so it loads its data again from its sources. Changes nothing else. Power BI allows 8 on-demand refreshes per model per day on Pro (48 on Premium or Fabric capacity). Follow it with powerbi_refresh_history. Requires write access on this instance.',
-    inputShape: { workspaceId: workspaceIdInput, datasetId: datasetIdInput },
+      'Start a refresh of a semantic model now, so it loads its data again from its sources: the whole model, or only some tables or partitions (tables, on a Premium, Premium Per User or Fabric capacity). Changes nothing else. Power BI allows 8 on-demand refreshes per model per day on Pro (48 on Premium or Fabric capacity). Follow it with powerbi_refresh_history. Requires write access on this instance.',
+    inputShape: { workspaceId: workspaceIdInput, datasetId: datasetIdInput, ...startRefreshInputShape },
     outputShape: startRefreshOutputShape,
     annotations: REFRESH_TOOL_ANNOTATIONS,
     returnsUpstreamContent: false,
@@ -365,6 +396,63 @@ export const POWERBI_TOOLS: ToolDefinition[] = [
       { access: 'write', method: 'POST', path: '/datasets/{datasetId}/refreshes' },
     ],
     handler: async (client, input) => startRefresh(client, input),
+  }),
+  defineTool({
+    name: 'powerbi_update_refresh_schedule',
+    title: 'Change the refresh schedule (Power BI)',
+    description:
+      'Change when a semantic model is refreshed automatically: on or off, weekdays, times, time zone, and whether the owner gets a mail when a refresh fails. Only the fields given are changed. Answers with the schedule as it is afterwards. Requires write access on this instance.',
+    inputShape: { workspaceId: workspaceIdInput, datasetId: datasetIdInput, ...updateScheduleInputShape },
+    outputShape: refreshScheduleOutputShape,
+    annotations: SCHEDULE_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Changed the refresh schedule.',
+    upstream: [
+      { access: 'write', method: 'PATCH', path: '/groups/{workspaceId}/datasets/{datasetId}/refreshSchedule' },
+      { access: 'write', method: 'PATCH', path: '/datasets/{datasetId}/refreshSchedule' },
+      { access: 'read', method: 'GET', path: '/groups/{workspaceId}/datasets/{datasetId}/refreshSchedule' },
+      { access: 'read', method: 'GET', path: '/datasets/{datasetId}/refreshSchedule' },
+    ],
+    handler: async (client, input) => updateRefreshSchedule(client, input),
+  }),
+  defineTool({
+    name: 'powerbi_model_definition',
+    title: 'Model measures, columns and relationships (Power BI)',
+    description:
+      'Read how a semantic model is built: its tables with columns (data and calculated, with their DAX), measures with their DAX, format strings, display folders and descriptions, hierarchies, calculation groups, relationships and translation languages. Use it before changing the model with powerbi_change_model. Security roles are only counted; data sources and queries are not shown. Power BI only gives the definition to a person with Write permission on the model.',
+    inputShape: { workspaceId: modelWorkspaceIdInput, datasetId: datasetIdInput, ...modelDefinitionInputShape },
+    outputShape: modelDefinitionOutputShape,
+    annotations: READ_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Read the model definition.',
+    upstream: GET_DEFINITION,
+    handler: async (client, input) => modelDefinition(client, input),
+  }),
+  defineTool({
+    name: 'powerbi_change_model',
+    title: 'Change a semantic model (Power BI)',
+    description: [
+      `Make up to ${MAX_MODEL_CHANGES} changes to one semantic model in one call, carried out together or not at all:`,
+      'create, update, rename, move or delete measures; create, update, rename or delete calculated columns; format strings, display folders, descriptions, hiding, sorting and data categories of columns and tables;',
+      'create, update or delete relationships; create or delete hierarchies; translations of names, descriptions and display folders;',
+      'create calculation groups and add, change or delete their items.',
+      'Every new or changed measure and calculated column is first checked by Power BI with a DAX query, and nothing is written if one is not accepted.',
+      'It never changes security roles, data sources, queries, partitions or model settings, never deletes a table or a data column, and never deletes data.',
+      'Renaming updates references in the model; report visuals that use the old name must be updated in the report.',
+      'Read the model with powerbi_model_definition first. Needs Write permission on the model. Requires write access on this instance.',
+    ].join(' '),
+    inputShape: { workspaceId: modelWorkspaceIdInput, datasetId: datasetIdInput, ...changeModelInputShape },
+    outputShape: changeModelOutputShape,
+    annotations: WRITE_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: false,
+    summary: 'Changed the semantic model.',
+    batch: { maxItems: MAX_MODEL_CHANGES, itemLogFields: ['action'] },
+    upstream: [
+      ...GET_DEFINITION,
+      ...EXECUTE_QUERIES,
+      { access: 'write', method: 'POST', path: '/workspaces/{workspaceId}/semanticModels/{datasetId}/updateDefinition', api: 'fabric' },
+    ],
+    handler: async (client, input) => changeModel(client, input),
   }),
 ];
 

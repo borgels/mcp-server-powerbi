@@ -1,0 +1,308 @@
+import { describe, expect, it, vi } from 'vitest';
+import { createPowerbiGateway } from '../src/gateway.js';
+import { PowerbiClient, readOnlyClient } from '../src/powerbi/client.js';
+import { BASE, texts } from './helpers.js';
+import { definitionAnswer, FABRIC, sampleBim, sentDefinition } from './model-fixture.js';
+
+const MODEL = `${FABRIC}/workspaces/w1/semanticModels/d1`;
+const QUERIES = `${BASE}/groups/w1/datasets/d1/executeQueries`;
+
+type Handler = (url: string, init: RequestInit) => Response | Promise<Response>;
+
+const ok = () => Response.json({ results: [{ tables: [{ rows: [{ '[c0]': 1 }] }] }] });
+
+/** A fetch that answers by "METHOD URL-without-query", with defaults for the definition and DAX queries. */
+function router(overrides: Record<string, Handler> = {}, bim = sampleBim()) {
+  return vi.fn(async (input: string | URL, init: RequestInit = {}) => {
+    const url = String(input);
+    const key = `${init.method ?? 'GET'} ${url.split('?')[0]}`;
+    const handler =
+      overrides[key] ??
+      ({
+        [`POST ${MODEL}/getDefinition`]: () => Response.json(definitionAnswer(bim)),
+        [`POST ${MODEL}/updateDefinition`]: () => new Response(null, { status: 200 }),
+        [`POST ${QUERIES}`]: ok,
+      } as Record<string, Handler>)[key];
+    if (!handler) return Response.json({ message: `no route ${key}` }, { status: 404 });
+    return handler(url, init);
+  });
+}
+
+function gatewayWith(fetchImpl: ReturnType<typeof router>) {
+  return createPowerbiGateway({
+    accessToken: 'tttt-mmmm-oooo-dddd-1',
+    baseUrl: BASE,
+    fetchImpl: fetchImpl as unknown as typeof fetch,
+    policy: { enableWrites: true },
+    sleep: async () => undefined,
+  });
+}
+
+function calls(fetchImpl: ReturnType<typeof router>, suffix: string) {
+  return (fetchImpl.mock.calls as unknown as Array<[string, RequestInit]>).filter(([url]) => url.split('?')[0]!.endsWith(suffix));
+}
+
+function sentBim(fetchImpl: ReturnType<typeof router>) {
+  const [call] = calls(fetchImpl, '/updateDefinition');
+  expect(call, 'an updateDefinition request').toBeDefined();
+  return sentDefinition(JSON.parse(String(call![1].body)));
+}
+
+function tableOf(bim: Record<string, unknown>, name: string) {
+  return ((bim.model as { tables: Array<Record<string, unknown>> }).tables).find(t => t.name === name)!;
+}
+
+async function change(items: unknown[], fetchImpl = router(), extra: Record<string, unknown> = {}) {
+  const gw = gatewayWith(fetchImpl);
+  const result = await gw.callTool('change_model', { workspaceId: 'w1', datasetId: 'd1', items, ...extra } as never);
+  return { result, fetchImpl };
+}
+
+describe('powerbi_model_definition', () => {
+  it('reads the model in TMSL form and shows measures and columns, but not roles, members or data sources', async () => {
+    const fetchImpl = router();
+    const result = await gatewayWith(fetchImpl).callTool('model_definition', { workspaceId: 'w1', datasetId: 'd1' });
+    expect(result.isError, texts(result).join(' ')).toBeUndefined();
+    const [call] = calls(fetchImpl, '/getDefinition');
+    expect(call![0]).toBe(`${MODEL}/getDefinition?format=TMSL`);
+    const data = result.structuredContent as { tables: Array<{ name: string; measures: Array<{ name: string; expression: string }>; columns: Array<{ name: string; kind: string }> }>; securityRoles: number; cultures: string[] };
+    const sales = data.tables.find(t => t.name === 'Sales')!;
+    expect(sales.measures.find(m => m.name === 'Total Cost')!.expression).toBe('SUM(\n  Sales[Cost]\n)');
+    expect(sales.columns.find(c => c.name === 'Profit')!.kind).toBe('calculated');
+    expect(data.securityRoles).toBe(1);
+    expect(data.cultures).toEqual(['da-DK']);
+    const text = JSON.stringify(result);
+    expect(text).not.toContain('db.example.test');
+    expect(text).not.toContain('someone@example.test');
+    expect(text).not.toContain('Nordic');
+  });
+
+  it('polls a long-running read and fetches its result', async () => {
+    const op = '11111111-2222-3333-4444-555555555555';
+    let polls = 0;
+    const fetchImpl = router({
+      [`POST ${MODEL}/getDefinition`]: () => new Response(null, { status: 202, headers: { 'x-ms-operation-id': op, 'retry-after': '1' } }),
+      [`GET ${FABRIC}/operations/${op}`]: () => Response.json({ status: ++polls < 2 ? 'Running' : 'Succeeded' }),
+      [`GET ${FABRIC}/operations/${op}/result`]: () => Response.json(definitionAnswer()),
+    });
+    const result = await gatewayWith(fetchImpl).callTool('model_definition', { workspaceId: 'w1', datasetId: 'd1' });
+    expect(result.isError, texts(result).join(' ')).toBeUndefined();
+    expect(polls).toBe(2);
+  });
+
+  it('explains a model Power BI does not give the definition of', async () => {
+    const fetchImpl = router({
+      [`POST ${MODEL}/getDefinition`]: () => Response.json({ errorCode: 'OperationNotSupportedForItem', message: 'vendor text' }, { status: 400 }),
+    });
+    const result = await gatewayWith(fetchImpl).callTool('model_definition', { workspaceId: 'w1', datasetId: 'd1' });
+    expect(result.isError).toBe(true);
+    expect(texts(result).join(' ')).toContain('does not allow reading or changing');
+    expect(texts(result).join(' ')).not.toContain('vendor text');
+  });
+
+  it('cannot write through the read-only client', async () => {
+    const client = readOnlyClient(new PowerbiClient({ accessToken: 'tttt-mmmm-oooo-dddd-1', fetchImpl: router() as unknown as typeof fetch }), 'powerbi_model_definition');
+    await expect(client.fabricOperation('/workspaces/w1/semanticModels/d1/updateDefinition', {})).rejects.toThrow('refused');
+  });
+});
+
+describe('powerbi_change_model', () => {
+  it('adds a measure after Power BI checked its DAX, and sends back every part but .platform', async () => {
+    const { result, fetchImpl } = await change([
+      { action: 'create_measure', table: 'Sales', name: 'Margin %', expression: 'DIVIDE([Gross Profit], [Revenue])', formatString: '0.0 %', displayFolder: 'Margins' },
+    ]);
+    expect(result.isError, texts(result).join(' ')).toBeUndefined();
+    const [query] = calls(fetchImpl, '/executeQueries');
+    expect(JSON.parse(String(query![1].body)).queries[0].query).toContain("MEASURE 'Sales'[Margin %] = DIVIDE([Gross Profit], [Revenue])");
+    const { bim, paths } = sentBim(fetchImpl);
+    expect(paths).toEqual(['model.bim', 'definition.pbism']);
+    const measure = (tableOf(bim, 'Sales').measures as Array<Record<string, unknown>>).find(m => m.name === 'Margin %')!;
+    expect(measure).toMatchObject({ expression: 'DIVIDE([Gross Profit], [Revenue])', formatString: '0.0 %', displayFolder: 'Margins' });
+    // What the server never changes is sent back as it was read.
+    const before = sampleBim().model as Record<string, unknown>;
+    const after = bim.model as Record<string, unknown>;
+    for (const key of ['roles', 'dataSources', 'expressions']) expect(after[key]).toEqual(before[key]);
+    expect(tableOf(bim, 'Sales').partitions).toEqual(tableOf(sampleBim(), 'Sales').partitions);
+    const data = result.structuredContent as { ok: number; daxChecked: number };
+    expect(data).toMatchObject({ total: 1, ok: 1, failed: 0, unknown: 0, daxChecked: 1 });
+  });
+
+  it('renames a measure and updates the measures and translations that refer to it', async () => {
+    const { result, fetchImpl } = await change([{ action: 'update_measure', table: 'Sales', name: 'Revenue', newName: 'Sales Amount' }]);
+    expect(result.isError, texts(result).join(' ')).toBeUndefined();
+    const { bim } = sentBim(fetchImpl);
+    const measures = tableOf(bim, 'Sales').measures as Array<Record<string, unknown>>;
+    expect(measures.map(m => m.name)).toContain('Sales Amount');
+    expect(measures.find(m => m.name === 'Gross Profit')!.expression).toBe('[Sales Amount] - [Total Cost]');
+    expect(JSON.stringify((bim.model as Record<string, unknown>).cultures)).toContain('"name":"Sales Amount"');
+    expect((result.structuredContent as { notes: string[] }).notes.join(' ')).toContain('Report visuals');
+  });
+
+  it('renames a column and updates calculated columns, relationships and hierarchies', async () => {
+    const { result, fetchImpl } = await change([{ action: 'update_column', table: 'Sales', name: 'Amount', newName: 'Net Amount' }]);
+    expect(result.isError, texts(result).join(' ')).toBeUndefined();
+    const { bim } = sentBim(fetchImpl);
+    const columns = tableOf(bim, 'Sales').columns as Array<Record<string, unknown>>;
+    expect(columns.find(c => c.name === 'Profit')!.expression).toBe("'Sales'[Net Amount] - Sales[Cost]");
+    expect((tableOf(bim, 'Sales').measures as Array<Record<string, unknown>>)[0]!.expression).toBe("SUM('Sales'[Net Amount])");
+    expect(columns.find(c => c.name === 'Net Amount')!.sourceColumn).toBe('Amount');
+  });
+
+  it('refuses to rename a column a security role uses, and sends nothing', async () => {
+    const { result, fetchImpl } = await change([{ action: 'update_column', table: 'Customer', name: 'Region', newName: 'Area' }]);
+    expect(result.isError).toBe(true);
+    expect(texts(result).join(' ')).toContain('row-level security role');
+    expect(calls(fetchImpl, '/updateDefinition')).toHaveLength(0);
+  });
+
+  it('refuses to delete a measure another measure uses; deletes one nothing uses', async () => {
+    const refused = await change([{ action: 'delete_measure', table: 'Sales', name: 'Revenue' }]);
+    expect(refused.result.isError).toBe(true);
+    expect(texts(refused.result).join(' ')).toContain('Row 0');
+    expect(texts(refused.result).join(' ')).toContain('Gross Profit');
+    expect(calls(refused.fetchImpl, '/updateDefinition')).toHaveLength(0);
+
+    const { result, fetchImpl } = await change([{ action: 'delete_measure', table: 'Sales', name: 'Gross Profit' }]);
+    expect(result.isError, texts(result).join(' ')).toBeUndefined();
+    expect((tableOf(sentBim(fetchImpl).bim, 'Sales').measures as unknown[]).length).toBe(2);
+  });
+
+  it('never deletes a data column', async () => {
+    const { result } = await change([{ action: 'delete_calculated_column', table: 'Sales', name: 'Cost' }]);
+    expect(result.isError).toBe(true);
+    expect(texts(result).join(' ')).toContain('data column');
+  });
+
+  it('writes nothing when Power BI does not accept a DAX expression, and names the row', async () => {
+    const fetchImpl = router({
+      [`POST ${QUERIES}`]: (_url, init) =>
+        String(init.body).includes('NOPE(') ? new Response('bad', { status: 400 }) : ok(),
+    });
+    const { result } = await change(
+      [
+        { action: 'create_measure', table: 'Sales', name: 'Fine', expression: '[Revenue] * 2' },
+        { action: 'create_measure', table: 'Sales', name: 'Broken', expression: 'NOPE([Revenue])' },
+      ],
+      fetchImpl,
+    );
+    expect(result.isError).toBe(true);
+    const text = texts(result).join(' ');
+    expect(text).toContain('Row 1');
+    expect(text).not.toContain('Row 0');
+    expect(calls(fetchImpl, '/updateDefinition')).toHaveLength(0);
+  });
+
+  it('stops when the DAX check cannot run, unless checkDax is false', async () => {
+    const fetchImpl = router({ [`POST ${QUERIES}`]: () => new Response(null, { status: 403 }) });
+    const { result } = await change([{ action: 'create_measure', table: 'Sales', name: 'X', expression: '1' }], fetchImpl);
+    expect(result.isError).toBe(true);
+    expect(texts(result).join(' ')).toContain('checkDax');
+    expect(calls(fetchImpl, '/updateDefinition')).toHaveLength(0);
+
+    const again = await change([{ action: 'create_measure', table: 'Sales', name: 'X', expression: '1' }], fetchImpl, { checkDax: false });
+    expect(again.result.isError, texts(again.result).join(' ')).toBeUndefined();
+    expect(calls(fetchImpl, '/updateDefinition')).toHaveLength(1);
+  });
+
+  it('creates a calculation group, relationships, hierarchies and translations in one write', async () => {
+    const { result, fetchImpl } = await change([
+      {
+        action: 'create_calculation_group',
+        name: 'Time Intelligence',
+        items: [{ name: 'Current', expression: 'SELECTEDMEASURE()' }, { name: 'YTD', expression: "CALCULATE(SELECTEDMEASURE(), DATESYTD(Sales[OrderDate]))" }],
+      },
+      { action: 'delete_relationship', fromTable: 'Sales', fromColumn: 'CustomerKey', toTable: 'Customer', toColumn: 'CustomerKey' },
+      { action: 'create_relationship', fromTable: 'Customer', fromColumn: 'CustomerKey', toTable: 'Sales', toColumn: 'CustomerKey', crossFilteringBehavior: 'bothDirections' },
+      { action: 'create_hierarchy', table: 'Customer', name: 'Place', levels: [{ name: 'Region', column: 'Region' }, { name: 'Country', column: 'Country' }] },
+      { action: 'set_translation', culture: 'de-DE', objectType: 'measure', table: 'Sales', name: 'Revenue', caption: 'Umsatz' },
+      { action: 'create_calculated_column', table: 'Sales', name: 'Big', expression: 'Sales[Amount] > 1000', dataType: 'boolean' },
+    ]);
+    expect(result.isError, texts(result).join(' ')).toBeUndefined();
+    const { bim } = sentBim(fetchImpl);
+    const model = bim.model as Record<string, unknown>;
+    const group = tableOf(bim, 'Time Intelligence');
+    expect((group.partitions as Array<{ source: { type: string } }>)[0]!.source.type).toBe('calculationGroup');
+    expect(model.discourageImplicitMeasures).toBe(true);
+    expect((model.relationships as Array<Record<string, unknown>>)).toHaveLength(1);
+    expect((model.relationships as Array<Record<string, unknown>>)[0]).toMatchObject({ fromTable: 'Customer', crossFilteringBehavior: 'bothDirections' });
+    expect(JSON.stringify(model.cultures)).toContain('Umsatz');
+    const notes = (result.structuredContent as { notes: string[] }).notes.join(' ');
+    expect(notes).toContain('powerbi_refresh_dataset');
+    const queries = calls(fetchImpl, '/executeQueries').map(([, init]) => JSON.parse(String(init.body)).queries[0].query as string);
+    expect(queries.some(q => q.includes("COLUMN 'Sales'[Big] = Sales[Amount] > 1000"))).toBe(true);
+  });
+
+  it('reports a refused write as failed, and a write without an answer as unknown', async () => {
+    const refused = router({ [`POST ${MODEL}/updateDefinition`]: () => Response.json({ errorCode: 'InsufficientPrivileges' }, { status: 403 }) });
+    const a = await change([{ action: 'update_table', table: 'Sales', description: 'Orders' }], refused);
+    expect(a.result.isError).toBe(true);
+    expect(a.result.structuredContent).toMatchObject({ failed: 1, ok: 0 });
+    expect(JSON.stringify(a.result)).toContain('Write permission');
+
+    const op = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const pending = router({
+      [`POST ${MODEL}/updateDefinition`]: () => new Response(null, { status: 202, headers: { 'x-ms-operation-id': op } }),
+      [`GET ${FABRIC}/operations/${op}`]: () => Response.json({ status: 'Running' }),
+    });
+    const gw = createPowerbiGateway({
+      accessToken: 'tttt-mmmm-oooo-dddd-1',
+      baseUrl: BASE,
+      fetchImpl: pending as unknown as typeof fetch,
+      policy: { enableWrites: true },
+      sleep: async () => undefined,
+      operationBudgetMs: 5_000,
+    });
+    const b = await gw.callTool('change_model', { workspaceId: 'w1', datasetId: 'd1', items: [{ action: 'update_table', table: 'Sales', isHidden: false }] });
+    expect(b.structuredContent).toMatchObject({ unknown: 1, ok: 0 });
+
+    const failed = router({
+      [`POST ${MODEL}/updateDefinition`]: () => new Response(null, { status: 202, headers: { 'x-ms-operation-id': op } }),
+      [`GET ${FABRIC}/operations/${op}`]: () => Response.json({ status: 'Failed', error: { errorCode: 'CorruptedPayload', message: 'vendor' } }),
+    });
+    const c = await change([{ action: 'update_table', table: 'Sales', isHidden: true }], failed);
+    expect(c.result.structuredContent).toMatchObject({ failed: 1 });
+    expect(JSON.stringify(c.result)).not.toContain('vendor');
+  });
+
+  it('refuses unknown objects with a sentence per row, before anything is sent', async () => {
+    const { result, fetchImpl } = await change([
+      { action: 'update_measure', table: 'Sales', name: 'Nope', expression: '1' },
+      { action: 'create_measure', table: 'Missing', name: 'Y', expression: '1' },
+    ]);
+    expect(result.isError).toBe(true);
+    const text = texts(result).join(' ');
+    expect(text).toContain('Row 0: There is no measure "Nope"');
+    expect(text).toContain('Row 1: There is no table "Missing"');
+    expect(calls(fetchImpl, '/executeQueries')).toHaveLength(0);
+    expect(calls(fetchImpl, '/updateDefinition')).toHaveLength(0);
+  });
+});
+
+describe('refreshes', () => {
+  it('refreshes single tables as an enhanced refresh, and explains a refusal', async () => {
+    const path = `${BASE}/groups/w1/datasets/d1/refreshes`;
+    const fetchImpl = router({ [`POST ${path}`]: () => new Response(null, { status: 202, headers: { requestid: '12345678-1234-1234-1234-123456789012' } }) });
+    const result = await gatewayWith(fetchImpl).callTool('refresh_dataset', { workspaceId: 'w1', datasetId: 'd1', tables: [{ table: 'Sales', partition: 'Sales-2026' }], type: 'dataOnly' });
+    expect(result.isError, texts(result).join(' ')).toBeUndefined();
+    const [call] = calls(fetchImpl, '/refreshes');
+    expect(JSON.parse(String(call![1].body))).toEqual({ type: 'dataOnly', commitMode: 'transactional', retryCount: 0, objects: [{ table: 'Sales', partition: 'Sales-2026' }] });
+
+    const refusing = router({ [`POST ${path}`]: () => new Response(null, { status: 400 }) });
+    const refused = await gatewayWith(refusing).callTool('refresh_dataset', { workspaceId: 'w1', datasetId: 'd1', tables: [{ table: 'Sales' }] });
+    expect(refused.isError).toBe(true);
+    expect(texts(refused).join(' ')).toContain('Premium Per User');
+  });
+
+  it('changes only the given fields of the refresh schedule', async () => {
+    const path = `${BASE}/groups/w1/datasets/d1/refreshSchedule`;
+    const fetchImpl = router({
+      [`PATCH ${path}`]: () => new Response(null, { status: 200 }),
+      [`GET ${path}`]: () => Response.json({ enabled: true, days: ['Monday'], times: ['07:00'], localTimeZoneId: 'Romance Standard Time' }),
+    });
+    const result = await gatewayWith(fetchImpl).callTool('update_refresh_schedule', { workspaceId: 'w1', datasetId: 'd1', times: ['13:30', '07:00'], mailOnFailure: true });
+    expect(result.isError, texts(result).join(' ')).toBeUndefined();
+    const [call] = calls(fetchImpl, '/refreshSchedule').filter(([, init]) => init.method === 'PATCH');
+    expect(JSON.parse(String(call![1].body))).toEqual({ value: { times: ['07:00', '13:30'], notifyOption: 'MailOnFailure' } });
+    expect(result.structuredContent).toMatchObject({ enabled: true, timeZone: 'Romance Standard Time' });
+  });
+});

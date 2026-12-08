@@ -40,6 +40,13 @@ export interface PowerbiClientOptions {
   retryBudgetMs?: number;
   /** Allow a base URL outside UPSTREAM_HOST_SUFFIXES (env POWERBI_ALLOW_CUSTOM_BASE_URL=true). */
   allowCustomBaseUrl?: boolean;
+  /**
+   * Fabric REST API base URL, for reading and writing model definitions (default https://api.fabric.microsoft.com/v1).
+   * When omitted, read from POWERBI_FABRIC_BASE_URL in `credentialEnv`. Checked like baseUrl.
+   */
+  fabricBaseUrl?: string;
+  /** Most time spent waiting for one long-running Fabric operation (default 120 s). */
+  operationBudgetMs?: number;
   /** Injectable for tests. */
   sleep?: (ms: number) => Promise<void>;
 }
@@ -58,13 +65,46 @@ export const DEFAULT_BASE_URL = 'https://api.powerbi.com/v1.0/myorg';
  * Hosts the access token may be sent to (exact host or any subdomain).
  * Loopback http is always allowed for local mocks.
  */
-export const UPSTREAM_HOST_SUFFIXES: readonly string[] = ['api.powerbi.com'];
+export const UPSTREAM_HOST_SUFFIXES: readonly string[] = ['api.powerbi.com', 'api.fabric.microsoft.com'];
+
+/**
+ * The Fabric REST API, where a semantic model's definition is read and written
+ * (https://learn.microsoft.com/en-us/rest/api/fabric/semanticmodel/items). It takes the same delegated access token
+ * as the Power BI REST API (resource https://analysis.windows.net/powerbi/api).
+ */
+export const DEFAULT_FABRIC_BASE_URL = 'https://api.fabric.microsoft.com/v1';
 
 /**
  * The only POST a read-only tool may send: a DAX query (executeQueries), with
  * or without a workspace. It reads data and changes nothing.
  */
 export const EXECUTE_QUERIES_PATH = /^(?:\/groups\/[^/]+)?\/datasets\/[^/]+\/executeQueries$/;
+
+/** The only Fabric POST a read-only tool may send: reading a semantic model's definition. It changes nothing. */
+export const GET_DEFINITION_PATH = /^\/workspaces\/[^/]+\/semanticModels\/[^/]+\/getDefinition$/;
+
+/**
+ * Fabric error codes the client keeps from an error answer (`errorCode`), so a tool can say what went wrong in its own
+ * words. Any other code, and the vendor's message, is never read into an error.
+ */
+export const KNOWN_FABRIC_ERROR_CODES: ReadonlySet<string> = new Set([
+  'OperationNotSupportedForItem',
+  'CorruptedPayload',
+  'InvalidDefinitionParts',
+  'InvalidDefinitionFormat',
+  'ItemNotFound',
+  'InsufficientPrivileges',
+  'InsufficientScopes',
+  'Unauthorized',
+  'FeatureNotAvailable',
+  'CapacityNotActive',
+  'InvalidInput',
+  'RequestBlocked',
+  'ItemDefinitionBlockedBySensitivityLabel',
+]);
+
+/** Most time spent waiting for one long-running Fabric operation (default 120 s). */
+const DEFAULT_OPERATION_BUDGET_MS = 120_000;
 
 export const DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
 const MAX_RESPONSE_BYTES_LIMIT = 100 * 1024 * 1024;
@@ -124,6 +164,31 @@ export interface UpstreamClient {
   executeQueries<T>(path: string, body: unknown): Promise<T>;
   /** A POST whose answer is 202 Accepted with the request's id in a header (a dataset refresh). */
   postAccepted(path: string, body: unknown): Promise<{ requestId: string | null }>;
+  /**
+   * A POST to the Fabric REST API that may run as a long-running operation (200 with the answer, or 202 and then
+   * polled until it succeeds or fails). `wantResult` fetches the operation's result when it ran long. Throws
+   * FabricOperationError when the operation failed, and FabricOperationPendingError when it did not end in time (it
+   * may still be carried out).
+   */
+  fabricOperation<T>(path: string, body: unknown, options?: { query?: Record<string, QueryValue>; wantResult?: boolean }): Promise<T | null>;
+}
+
+/** A long-running Fabric operation that ended as failed. `code` is one of KNOWN_FABRIC_ERROR_CODES, or undefined. */
+export class FabricOperationError extends Error {
+  readonly code: string | undefined;
+  constructor(code: string | undefined) {
+    super(`The Power BI operation failed${code ? ` (${code})` : ''}.`);
+    this.name = 'FabricOperationError';
+    this.code = code;
+  }
+}
+
+/** A long-running Fabric operation that had not ended when the client stopped waiting: it may still be carried out. */
+export class FabricOperationPendingError extends Error {
+  constructor(seconds: number) {
+    super(`The Power BI operation had not finished after ${seconds} seconds; it may still be carried out.`);
+    this.name = 'FabricOperationPendingError';
+  }
 }
 
 /**
@@ -146,6 +211,12 @@ export function readOnlyClient(client: UpstreamClient, toolName: string): Upstre
       return client.executeQueries(path, body);
     },
     postAccepted: refuse('POST'),
+    fabricOperation: async (path, body, options) => {
+      if (!GET_DEFINITION_PATH.test(path)) {
+        throw new Error(`Read-only tool ${toolName} attempted a Fabric POST that does not read a model definition; refused.`);
+      }
+      return client.fabricOperation(path, body, options);
+    },
   };
 }
 
@@ -166,6 +237,8 @@ export class PowerbiClient implements UpstreamClient {
   readonly redactor: SecretRedactor;
   private readonly accessToken?: string;
   readonly baseUrl: string;
+  readonly fabricBaseUrl: string;
+  private readonly operationBudgetMs: number;
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
   private readonly maxResponseBytes: number;
@@ -181,10 +254,13 @@ export class PowerbiClient implements UpstreamClient {
     this.redactor = new SecretRedactor().addHeader(API_KEY_HEADER).addSecret(this.accessToken);
     const baseUrl = options.baseUrl ?? readEnvString('POWERBI_BASE_URL', credentialEnv) ?? DEFAULT_BASE_URL;
     this.baseUrl = trimTrailingSlash(baseUrl);
-    assertSafeBaseUrl(
-      this.baseUrl,
-      options.allowCustomBaseUrl ?? readEnvBoolean('POWERBI_ALLOW_CUSTOM_BASE_URL', false),
+    const allowCustom = options.allowCustomBaseUrl ?? readEnvBoolean('POWERBI_ALLOW_CUSTOM_BASE_URL', false);
+    assertSafeBaseUrl(this.baseUrl, allowCustom);
+    this.fabricBaseUrl = trimTrailingSlash(
+      options.fabricBaseUrl ?? readEnvString('POWERBI_FABRIC_BASE_URL', credentialEnv) ?? DEFAULT_FABRIC_BASE_URL,
     );
+    assertSafeBaseUrl(this.fabricBaseUrl, allowCustom);
+    this.operationBudgetMs = intOption('operationBudgetMs', options.operationBudgetMs, undefined, DEFAULT_OPERATION_BUDGET_MS, 0, 600_000);
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.timeoutMs = intOption('timeoutMs', options.timeoutMs, 'POWERBI_TIMEOUT_MS', 30_000, 1, MAX_TIMER_MS);
     this.maxResponseBytes = intOption(
@@ -260,7 +336,8 @@ export class PowerbiClient implements UpstreamClient {
     method: HttpMethod,
     url: string,
     body?: unknown,
-    onHeaders?: (headers: Headers) => void,
+    onHeaders?: (headers: Headers, status: number) => void,
+    readErrorCode = false,
   ): Promise<T> {
     const headers = this.headers();
     const init: RequestInit = { method, headers };
@@ -279,19 +356,78 @@ export class PowerbiClient implements UpstreamClient {
       }
 
       if (!response.ok) {
-        // The body is the vendor's text: it is never read into an error, a result or an audit record.
-        await discardBody(response);
+        // The body is the vendor's text: it is never read into an error, a result or an audit record. From a Fabric
+        // answer only its errorCode is kept, and only when it is one of KNOWN_FABRIC_ERROR_CODES.
+        const code = readErrorCode ? await knownErrorCode(response) : (await discardBody(response), undefined);
         throw new PowerbiHttpError({
           status: response.status,
           url: describeUrl(url),
           retryAfter: response.headers.get('retry-after') ?? undefined,
           requestId: requestIdFrom(response.headers),
+          ...(code ? { code } : {}),
         });
       }
 
-      onHeaders?.(response.headers);
+      onHeaders?.(response.headers, response.status);
       return (await readResponseBody(response, this.maxResponseBytes)) as T;
     });
+  }
+
+  async fabricOperation<T>(
+    path: string,
+    body: unknown,
+    options: { query?: Record<string, QueryValue>; wantResult?: boolean } = {},
+  ): Promise<T | null> {
+    const url = this.fabricUrl(path, options.query);
+    let accepted = false;
+    let operationId: string | null = null;
+    let retryAfterMs: number | undefined;
+    const answer = await this.request<T>('POST', url, body, (headers, status) => {
+      if (status !== 202) return;
+      accepted = true;
+      operationId = operationIdFrom(headers);
+      retryAfterMs = parseRetryAfterMs(headers.get('retry-after'));
+    }, true);
+    if (!accepted) return answer ?? null;
+    if (operationId === null) {
+      // Accepted, but without an id we can follow: whether it was carried out cannot be told.
+      throw new FabricOperationPendingError(0);
+    }
+    return this.waitForOperation<T>(operationId, retryAfterMs, options.wantResult === true);
+  }
+
+  /** Polls a long-running Fabric operation by its id (a GUID) until it ends or the budget is spent. */
+  private async waitForOperation<T>(operationId: string, firstWaitMs: number | undefined, wantResult: boolean): Promise<T | null> {
+    const stateUrl = this.fabricUrl(`/operations/${operationId}`);
+    let waited = 0;
+    let wait = clampWait(firstWaitMs ?? 2_000);
+    for (;;) {
+      if (waited + wait > this.operationBudgetMs) {
+        throw new FabricOperationPendingError(Math.round(this.operationBudgetMs / 1000));
+      }
+      await this.sleep(wait);
+      waited += wait;
+      const state = (await this.request<unknown>('GET', stateUrl, undefined, undefined, true)) as Record<string, unknown> | null;
+      const status = typeof state?.status === 'string' ? state.status : '';
+      if (status === 'Succeeded') {
+        return wantResult ? ((await this.request<T>('GET', `${stateUrl}/result`, undefined, undefined, true)) ?? null) : null;
+      }
+      if (status === 'Failed') {
+        const error = state?.error && typeof state.error === 'object' ? (state.error as Record<string, unknown>) : {};
+        const code = typeof error.errorCode === 'string' && KNOWN_FABRIC_ERROR_CODES.has(error.errorCode) ? error.errorCode : undefined;
+        throw new FabricOperationError(code);
+      }
+      wait = clampWait(wait * 1.5);
+    }
+  }
+
+  private fabricUrl(path: string, query?: Record<string, QueryValue>): string {
+    const url = new URL(`${this.fabricBaseUrl}${path.startsWith('/') ? path : `/${path}`}`);
+    for (const [key, value] of Object.entries(query ?? {})) {
+      if (value === undefined || value === null || value === '') continue;
+      url.searchParams.set(key, String(value));
+    }
+    return url.toString();
   }
 
   /**
@@ -559,6 +695,35 @@ function acceptedRequestId(headers: Headers): string | null {
   if (direct && GUID.test(direct)) return direct.toLowerCase();
   const last = headers.get('location')?.split('?')[0]?.split('/').pop()?.trim();
   return last && GUID.test(last) ? last.toLowerCase() : null;
+}
+
+/** The id of an accepted long-running Fabric operation: `x-ms-operation-id`, or the last segment of `Location`. */
+function operationIdFrom(headers: Headers): string | null {
+  const direct = headers.get('x-ms-operation-id')?.trim();
+  if (direct && GUID.test(direct)) return direct.toLowerCase();
+  const last = headers.get('location')?.split('?')[0]?.split('/').filter(Boolean).pop()?.trim();
+  return last && GUID.test(last) ? last.toLowerCase() : null;
+}
+
+/** A wait between polls: at least 1 s, at most 10 s. */
+function clampWait(ms: number): number {
+  return Math.min(10_000, Math.max(1_000, Math.round(ms)));
+}
+
+/**
+ * The `errorCode` of a Fabric error answer when it is one of KNOWN_FABRIC_ERROR_CODES; nothing else of the answer is
+ * kept. At most 64 KB of the body is read.
+ */
+async function knownErrorCode(response: Response): Promise<string | undefined> {
+  try {
+    const { bytes, exceeded } = await readUpTo(response, 64 * 1024);
+    if (exceeded) return undefined;
+    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+    const code = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>).errorCode : undefined;
+    return typeof code === 'string' && KNOWN_FABRIC_ERROR_CODES.has(code) ? code : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function trimTrailingSlash(value: string): string {

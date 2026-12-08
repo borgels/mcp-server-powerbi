@@ -8,6 +8,7 @@ import { API_KEY_HEADER, PowerbiClient } from '../src/powerbi/client.js';
 import { createPowerbiGateway, powerbiGatewayTools, powerbiToolCatalog, type GatewayJsonObject } from '../src/gateway.js';
 import { POWERBI_TOOLS } from '../src/tools/powerbi.js';
 import { BASE, auditLines, connect, stubFetch, texts } from './helpers.js';
+import { definitionAnswer, FABRIC } from './model-fixture.js';
 
 const originalEnv = { ...process.env };
 let dir: string;
@@ -190,10 +191,13 @@ const SAMPLE_INPUTS: Record<string, GatewayJsonObject> = {
   refresh_history: { workspaceId: 'w1', datasetId: 'd1' },
   refresh_schedule: { datasetId: 'd1' },
   refresh_dataset: { workspaceId: 'w1', datasetId: 'd1' },
+  update_refresh_schedule: { workspaceId: 'w1', datasetId: 'd1', enabled: true },
+  model_definition: { workspaceId: 'w1', datasetId: 'd1' },
+  change_model: { workspaceId: 'w1', datasetId: 'd1', items: [{ action: 'create_measure', table: 'Sales', name: 'Margin', expression: 'DIVIDE([Gross Profit], [Revenue])' }] },
 };
 
-/** The one POST a read tool may make: a DAX query. */
-const isExecuteQueries = (path: string) => /\/executeQueries$/.test(path);
+/** The POSTs a read tool may make: a DAX query, and reading a model definition. */
+const isExecuteQueries = (path: string) => /\/executeQueries$|\/getDefinition$/.test(path);
 
 describe('tool catalog', () => {
   it('lists every registered tool, matching the gateway definitions', async () => {
@@ -246,19 +250,30 @@ describe('tool catalog', () => {
     for (const entry of powerbiToolCatalog) {
       const input = SAMPLE_INPUTS[entry.name];
       expect(input, `sample input for ${entry.name}`).toBeDefined();
-      const fetchImpl = vi.fn(async () => Response.json({ value: [], results: [{ tables: [{ rows: [] }] }] }));
+      const fetchImpl = vi.fn(async (url: string) =>
+        String(url).includes('/getDefinition')
+          ? Response.json(definitionAnswer())
+          : String(url).includes('/updateDefinition')
+            ? new Response(null, { status: 200 })
+            : Response.json({ value: [], results: [{ tables: [{ rows: [] }] }] }),
+      );
       const gw = createPowerbiGateway({ accessToken: KEY_A, baseUrl: BASE, fetchImpl: fetchImpl as unknown as typeof fetch });
       const result = await gw.callTool(entry.name, input!);
       expect(result.isError, texts(result).join(' ')).toBeUndefined();
 
       const declared = entry.upstream.map(op => ({
+        api: op.api ?? 'powerbi',
         method: op.method,
         path: op.path.replace(/\{(\w+)\}/g, (_, name: string) => encodeURIComponent(String(input![name] ?? ''))),
       }));
-      const made = (fetchImpl.mock.calls as unknown as Array<[string, RequestInit]>).map(([url, init]) => ({
-        method: init.method,
-        path: new URL(url).pathname.slice(new URL(BASE).pathname.length),
-      }));
+      const made = (fetchImpl.mock.calls as unknown as Array<[string, RequestInit]>).map(([url, init]) => {
+        const fabric = String(url).startsWith(FABRIC);
+        return {
+          api: fabric ? 'fabric' : 'powerbi',
+          method: init.method,
+          path: new URL(url).pathname.slice(new URL(fabric ? FABRIC : BASE).pathname.length),
+        };
+      });
       for (const request of made) {
         expect(declared, `${entry.name} made ${request.method} ${request.path}`).toContainEqual(request);
       }

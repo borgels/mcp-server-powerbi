@@ -37,3 +37,14 @@ export const REFRESH_TOOL_ANNOTATIONS = {
   idempotentHint: false,
   openWorldHint: true,
 } as const;
+
+/**
+ * Changing a refresh schedule: it overwrites the schedule's earlier values (destructive) and gives the same result
+ * when repeated (idempotent).
+ */
+export const SCHEDULE_TOOL_ANNOTATIONS = {
+  readOnlyHint: false,
+  destructiveHint: true,
+  idempotentHint: true,
+  openWorldHint: true,
+} as const;

@@ -182,9 +182,15 @@ export class PowerbiHttpError extends Error {
   readonly retryAfter?: string;
   /** The vendor's own id for the request, when a response header gives one as a UUID or hex id. */
   readonly requestId?: string;
+  /**
+   * A Fabric error code from a fixed list of ours (KNOWN_FABRIC_ERROR_CODES in src/powerbi/client.ts), for a tool to
+   * explain the failure in its own words. Never any other code, and never in the message.
+   */
+  readonly code?: string;
 
-  constructor(input: { status: number; url: string; retryAfter?: string; requestId?: string }) {
+  constructor(input: { status: number; url: string; retryAfter?: string; requestId?: string; code?: string }) {
     super(httpErrorMessage(input.status, input.retryAfter));
+    if (input.code !== undefined) this.code = input.code;
     this.name = 'PowerbiHttpError';
     this.status = input.status;
     this.url = describeUrl(input.url);
