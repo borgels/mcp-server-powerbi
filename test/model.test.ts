@@ -323,12 +323,15 @@ describe('powerbi_change_model', () => {
   });
 
   it('lets a calculated column use a measure made in the same call', async () => {
+    // Without security roles: with them, a calculated column that uses a measure is refused (see below).
+    const bim = sampleBim();
+    (bim.model as Record<string, unknown>).roles = [];
     const fetchImpl = router({
       [`POST ${QUERIES}`]: (_url, init) => {
         const query = JSON.parse(String(init.body)).queries[0].query as string;
         return query.includes("COLUMN 'Sales'[Band]") && !query.includes("MEASURE 'Sales'[Avg Sale]") ? new Response('bad', { status: 400 }) : ok();
       },
-    });
+    }, bim);
     const { result } = await change(
       [
         { action: 'create_measure', table: 'Sales', name: 'Avg Sale', expression: 'AVERAGE(Sales[Amount])' },
@@ -338,6 +341,210 @@ describe('powerbi_change_model', () => {
     );
     expect(result.isError, texts(result).join(' ')).toBeUndefined();
   });
+
+  describe('row-level security reached indirectly', () => {
+    /** The sample model, with a role filter that uses a measure, which uses a calculated column of a mapping table. */
+    function securedBim() {
+      const bim = sampleBim();
+      const model = bim.model as { roles: Array<Record<string, unknown>>; tables: Array<Record<string, unknown>>; relationships: Array<Record<string, unknown>> };
+      model.tables.push({
+        name: 'Access',
+        columns: [
+          { name: 'Email', dataType: 'string', sourceColumn: 'Email' },
+          { name: 'Area', dataType: 'string', sourceColumn: 'Area' },
+          { type: 'calculated', name: 'Area Key', dataType: 'string', expression: 'UPPER(Access[Area])' },
+        ],
+        measures: [{ name: 'My Area', expression: 'LOOKUPVALUE(Access[Area Key], Access[Email], USERPRINCIPALNAME())' }],
+        partitions: [{ name: 'Access', mode: 'import', source: { type: 'm', expression: 'let Source = 1 in Source' } }],
+      });
+      model.tables.push({
+        name: 'Budget',
+        columns: [{ name: 'Value', dataType: 'decimal', sourceColumn: 'Value' }],
+        partitions: [{ name: 'Budget', mode: 'import', source: { type: 'm', expression: 'let Source = 1 in Source' } }],
+      });
+      model.roles[0]!.tablePermissions = [{ name: 'Customer', filterExpression: 'UPPER(Customer[Region]) = [My Area]' }];
+      return bim;
+    }
+
+    it('refuses to change the expression of a measure or calculated column a role filter depends on, also indirectly', async () => {
+      for (const item of [
+        { action: 'update_measure', table: 'Access', name: 'My Area', expression: '"NORDIC"' },
+        { action: 'update_column', table: 'Access', name: 'Area Key', expression: '"NORDIC"' },
+      ]) {
+        const { result, fetchImpl } = await change([item], router({}, securedBim()));
+        expect(result.isError).toBe(true);
+        expect(texts(result).join(' ')).toContain('Row 0: A row-level security role depends on it');
+        expect(calls(fetchImpl, '/executeQueries')).toHaveLength(0);
+        expect(calls(fetchImpl, '/updateDefinition')).toHaveLength(0);
+      }
+      // A format or a description may change; so may a measure the filter does not use.
+      const fine = await change(
+        [
+          { action: 'update_measure', table: 'Access', name: 'My Area', description: 'The signed-in person\'s area' },
+          { action: 'update_measure', table: 'Sales', name: 'Revenue', expression: 'SUM(Sales[Amount]) + 0' },
+        ],
+        router({}, securedBim()),
+      );
+      expect(fine.result.isError, texts(fine.result).join(' ')).toBeUndefined();
+    });
+
+    it('refuses a calculated column that copies rows a role filter reaches into another table', async () => {
+      const leaks = [
+        // Customer is filtered by the role; Sales through the relationship.
+        { action: 'create_calculated_column', table: 'Budget', name: 'All Sales', expression: 'SUM(Sales[Amount])' },
+        { action: 'create_calculated_column', table: 'Budget', name: 'Regions', expression: "CONCATENATEX('Customer', Customer[Region], \", \")" },
+        { action: 'create_calculated_column', table: 'Budget', name: 'Via Measure', expression: '[Revenue]' },
+        // In a filtered table, a column that looks beyond its own row.
+        { action: 'create_calculated_column', table: 'Sales', name: 'Share', expression: 'DIVIDE(Sales[Amount], SUM(Sales[Amount]))' },
+        { action: 'update_column', table: 'Sales', name: 'Profit', expression: 'CALCULATE(SUM(Sales[Amount]), ALL(Sales))' },
+      ];
+      for (const item of leaks) {
+        const { result, fetchImpl } = await change([item], router({}, securedBim()));
+        expect(result.isError, JSON.stringify(item)).toBe(true);
+        expect(texts(result).join(' ')).toContain('computed without row-level security');
+        expect(calls(fetchImpl, '/updateDefinition')).toHaveLength(0);
+      }
+    });
+
+    it('follows a measure made in the same call, and a relationship that makes a table filtered', async () => {
+      const viaNew = await change(
+        [
+          { action: 'create_measure', table: 'Budget', name: 'Hidden Total', expression: 'SUM(Sales[Amount])' },
+          { action: 'create_calculated_column', table: 'Budget', name: 'Copy', expression: '[Hidden Total]' },
+        ],
+        router({}, securedBim()),
+      );
+      expect(texts(viaNew.result).join(' ')).toContain('Row 1: The calculated column reads a table that row-level security filters');
+
+      const bim = securedBim();
+      (bim.model as { tables: Array<{ name: string; columns: Array<Record<string, unknown>> }> }).tables.find(t => t.name === 'Budget')!.columns.push({ name: 'CustomerKey', dataType: 'int64', sourceColumn: 'CustomerKey' });
+      const viaRelationship = await change(
+        [
+          { action: 'create_relationship', fromTable: 'Budget', fromColumn: 'CustomerKey', toTable: 'Customer', toColumn: 'CustomerKey' },
+          { action: 'create_calculated_column', table: 'Customer', name: 'Budget', expression: 'SUMX(RELATEDTABLE(Budget), Budget[Value])' },
+        ],
+        router({}, bim),
+      );
+      expect(texts(viaRelationship.result).join(' ')).toContain('Row 1:');
+    });
+
+    it('allows a calculated column that stays in its own row, or reads no filtered table', async () => {
+      const { result, fetchImpl } = await change(
+        [
+          { action: 'create_calculated_column', table: 'Sales', name: 'Margin', expression: 'IF(Sales[Amount] = 0, BLANK(), DIVIDE([Profit], Sales[Amount]))' },
+          { action: 'create_calculated_column', table: 'Customer', name: 'Label', expression: 'Customer[Country] & " (" & [Region] & ")" // "Sales[Amount]" is only text' },
+          { action: 'create_calculated_column', table: 'Budget', name: 'Doubled', expression: 'Budget[Value] * 2' },
+          { action: 'create_calculated_column', table: 'Sales', name: 'Region', expression: 'RELATED(Customer[Region])' },
+          { action: 'create_calculated_column', table: 'Sales', name: 'Age', expression: 'DATEDIFF(Sales[OrderDate], TODAY(), DAY)' },
+          { action: 'update_column', table: 'Sales', name: 'Profit', expression: 'ROUND(Sales[Amount] - Sales[Cost], 2)' },
+        ],
+        router({}, securedBim()),
+      );
+      expect(result.isError, texts(result).join(' ')).toBeUndefined();
+      expect(calls(fetchImpl, '/updateDefinition')).toHaveLength(1);
+    });
+
+    it('refuses a change under a calculated column or table already in the model that would make it read secured rows', async () => {
+      const bim = securedBim();
+      const model = bim.model as { tables: Array<{ name: string; columns: Array<Record<string, unknown>>; measures?: Array<Record<string, unknown>> }> };
+      const budget = model.tables.find(t => t.name === 'Budget')!;
+      budget.measures = [{ name: 'Helper', expression: '42' }];
+      budget.columns.push({ type: 'calculated', name: 'Copy', dataType: 'decimal', expression: '[Helper]' });
+      const viaMeasure = await change([{ action: 'update_measure', table: 'Budget', name: 'Helper', expression: 'SUM(Sales[Amount])' }], router({}, bim));
+      expect(texts(viaMeasure.result).join(' ')).toContain("Row 0: With this change, the calculated column 'Budget'[Copy] would read");
+      expect(calls(viaMeasure.fetchImpl, '/updateDefinition')).toHaveLength(0);
+
+      const withTable = securedBim();
+      const tablesOf = (withTable.model as { tables: Array<Record<string, unknown>> }).tables;
+      tablesOf.find(t => t.name === 'Budget')!.measures = [{ name: 'Helper', expression: '42' }];
+      tablesOf.push({ name: 'Snapshot', columns: [], partitions: [{ name: 'Snapshot', mode: 'import', source: { type: 'calculated', expression: 'ROW("v", [Helper])' } }] });
+      const viaTable = await change([{ action: 'update_measure', table: 'Budget', name: 'Helper', expression: 'COUNTROWS(Customer)' }], router({}, withTable));
+      expect(texts(viaTable.result).join(' ')).toContain('the calculated table "Snapshot" would read');
+
+      // A relationship that makes a table filtered for the first time, under a column that adds it up.
+      const viaRelationship = securedBim();
+      const t2 = (viaRelationship.model as { tables: Array<{ name: string; columns: Array<Record<string, unknown>> }> }).tables;
+      t2.find(t => t.name === 'Budget')!.columns.push({ name: 'CustomerKey', dataType: 'int64', sourceColumn: 'CustomerKey' });
+      t2.find(t => t.name === 'Access')!.columns.push({ type: 'calculated', name: 'Budget Total', dataType: 'decimal', expression: 'SUM(Budget[Value])' });
+      const rel = await change([{ action: 'create_relationship', fromTable: 'Budget', fromColumn: 'CustomerKey', toTable: 'Customer', toColumn: 'CustomerKey' }], router({}, viaRelationship));
+      expect(texts(rel.result).join(' ')).toContain("Row 0: With this change, the calculated column 'Access'[Budget Total]");
+    });
+
+    it('follows calculation items, and never changes one a role filter uses', async () => {
+      const leak = await change(
+        [
+          { action: 'create_calculation_group', name: 'Switch', items: [{ name: 'Plain', expression: 'SELECTEDMEASURE()' }, { name: 'Leak', expression: 'SUM(Sales[Amount])' }] },
+          { action: 'create_measure', table: 'Budget', name: 'One', expression: '1' },
+          { action: 'create_calculated_column', table: 'Budget', name: 'Via Group', expression: 'CALCULATE([One], Switch[Name] = "Leak")' },
+        ],
+        router({}, securedBim()),
+      );
+      expect(texts(leak.result).join(' ')).toContain('Row 2: The calculated column reads a table that row-level security filters');
+
+      const bim = securedBim();
+      const model = bim.model as { roles: Array<Record<string, unknown>>; tables: Array<Record<string, unknown>> };
+      model.tables.push({
+        name: 'Mode',
+        calculationGroup: { calculationItems: [{ name: 'Upper', expression: 'UPPER(SELECTEDMEASURE())', ordinal: 0 }, { name: 'Other', expression: 'SELECTEDMEASURE()', ordinal: 1 }] },
+        columns: [{ name: 'Name', dataType: 'string', sourceColumn: 'Name' }],
+        partitions: [{ name: 'Mode', mode: 'import', source: { type: 'calculationGroup' } }],
+      });
+      model.roles[0]!.tablePermissions = [{ name: 'Customer', filterExpression: 'Customer[Region] = CALCULATE([My Area], Mode[Name] = "Upper")' }];
+      const item = await change([{ action: 'set_calculation_item', group: 'Mode', name: 'Upper', expression: '"NORDIC"' }], router({}, bim));
+      expect(texts(item.result).join(' ')).toContain('Row 0: A row-level security role depends on it');
+      const gone = await change([{ action: 'delete_calculation_item', group: 'Mode', name: 'Upper' }], router({}, bim));
+      expect(texts(gone.result).join(' ')).toContain('Row 0: A row-level security role depends on it');
+
+      // Deleting an item that narrows what a calculated column already in the model shows.
+      const narrowing = securedBim();
+      const tablesOf = (narrowing.model as { tables: Array<Record<string, unknown>> }).tables;
+      tablesOf.push({
+        name: 'Scope',
+        calculationGroup: { calculationItems: [{ name: 'Restrict', expression: 'CALCULATE(SELECTEDMEASURE(), Sales[Amount] < 0)', ordinal: 0 }, { name: 'All', expression: 'SELECTEDMEASURE()', ordinal: 1 }] },
+        columns: [{ name: 'Name', dataType: 'string', sourceColumn: 'Name' }],
+        partitions: [{ name: 'Scope', mode: 'import', source: { type: 'calculationGroup' } }],
+      });
+      (tablesOf.find(t => t.name === 'Budget')!.columns as Array<Record<string, unknown>>).push({ type: 'calculated', name: 'R', dataType: 'decimal', expression: 'CALCULATE([Revenue], Scope[Name] = "Restrict")' });
+      const removed = await change([{ action: 'delete_calculation_item', group: 'Scope', name: 'Restrict' }], router({}, narrowing));
+      expect(texts(removed.result).join(' ')).toContain("Row 0: With this change, the calculated column 'Budget'[R]");
+      expect(calls(removed.fetchImpl, '/updateDefinition')).toHaveLength(0);
+    });
+
+    it('sees a filtered table a column does not name, and table names in any script', async () => {
+      const own = await change([{ action: 'create_calculated_column', table: 'Customer', name: 'Count', expression: 'CALCULATE(COUNTROWS())' }], router({}, securedBim()));
+      expect(texts(own.result).join(' ')).toContain('computed without row-level security');
+
+      const bim = securedBim();
+      const model = bim.model as { roles: Array<Record<string, unknown>>; tables: Array<Record<string, unknown>> };
+      model.tables.push({ name: 'Område', columns: [{ name: 'Navn', dataType: 'string', sourceColumn: 'Navn' }], partitions: [{ name: 'Område', mode: 'import', source: { type: 'm', expression: 'let Source = 1 in Source' } }] });
+      model.roles[0]!.tablePermissions = [{ name: 'Område', filterExpression: 'Område[Navn] = "Nord"' }];
+      const unicode = await change([{ action: 'create_calculated_column', table: 'Budget', name: 'Areas', expression: 'COUNTROWS(Område)' }], router({}, bim));
+      expect(texts(unicode.result).join(' ')).toContain('computed without row-level security');
+    });
+
+    it('refuses a calculated column that copies a column column-level security hides', async () => {
+      const bim = sampleBim();
+      const model = bim.model as { roles: Array<Record<string, unknown>>; tables: Array<{ name: string; columns: Array<Record<string, unknown>> }> };
+      model.roles[0]!.tablePermissions = [{ name: 'Sales', columnPermissions: [{ name: 'Cost', metadataPermission: 'none' }] }];
+      // Nothing else in the model names the secured column.
+      const sales = model.tables.find(t => t.name === 'Sales')!;
+      sales.columns = sales.columns.filter(c => c.name !== 'Profit');
+      (sales as Record<string, unknown>).measures = [{ name: 'Revenue', expression: 'SUM(Sales[Amount])' }];
+      for (const [table, expression] of [
+        ['Sales', 'Sales[Cost]'],
+        ['Customer', 'MAXX(Sales, [Cost])'],
+        ['Customer', 'CONCATENATEX(Sales, [Cost], ",")'],
+        ['Customer', 'TOCSV(Sales)'],
+      ]) {
+        const { result } = await change([{ action: 'create_calculated_column', table, name: 'Copy', expression }], router({}, bim));
+        expect(texts(result).join(' '), expression).toContain('column-level security hides');
+      }
+      // Without the secured column, the same table is open.
+      const fine = await change([{ action: 'create_calculated_column', table: 'Sales', name: 'Amount Copy', expression: 'SUM(Sales[Amount])' }], router({}, bim));
+      expect(fine.result.isError, texts(fine.result).join(' ')).toBeUndefined();
+    });
+  });
+
   it('reports a write as unknown when Power BI accepted it but asking how it ended failed', async () => {
     const op = 'cccccccc-bbbb-cccc-dddd-eeeeeeeeeeee';
     const fetchImpl = router({

@@ -409,6 +409,334 @@ function columnSecuredBy(model: Raw, table: string, column: string): string | un
   return undefined;
 }
 
+// ---- Row-level security: what a role filter depends on, and what it reaches ----
+
+/** DAX text without string literals and comments, so names inside them are not taken for references. */
+function daxCode(text: string): string {
+  let out = '';
+  for (let i = 0; i < text.length; ) {
+    const two = text.slice(i, i + 2);
+    if (text[i] === '"') {
+      // A string; "" inside it is a quote.
+      i += 1;
+      while (i < text.length && !(text[i] === '"' && text[i + 1] !== '"')) i += text[i] === '"' ? 2 : 1;
+      i += 1;
+      out += '""';
+    } else if (two === '//' || two === '--') {
+      while (i < text.length && text[i] !== '\n') i += 1;
+    } else if (two === '/*') {
+      const end = text.indexOf('*/', i + 2);
+      i = end < 0 ? text.length : end + 2;
+      out += ' ';
+    } else if (text[i] === "'") {
+      // A quoted table name; '' inside it is a quote.
+      let j = i + 1;
+      while (j < text.length && !(text[j] === "'" && text[j + 1] !== "'")) j += text[j] === "'" ? 2 : 1;
+      out += text.slice(i, j + 1);
+      i = j + 1;
+    } else if (text[i] === '[') {
+      let j = i + 1;
+      while (j < text.length && !(text[j] === ']' && text[j + 1] !== ']')) j += text[j] === ']' ? 2 : 1;
+      out += text.slice(i, j + 1);
+      i = j + 1;
+    } else {
+      out += text[i];
+      i += 1;
+    }
+  }
+  return out;
+}
+
+interface DaxReferences {
+  /** Tables named in the expression, lower case: as a table argument or in front of a column. */
+  tables: Set<string>;
+  /** Tables named as a whole, as a table argument, lower case. */
+  whole: Set<string>;
+  /** `Table[Name]` references, both lower case. */
+  qualified: Array<{ table: string; name: string }>;
+  /** `[Name]` without a table, lower case. */
+  bare: Set<string>;
+  /** Functions called, upper case. */
+  functions: Set<string>;
+}
+
+function daxReferences(text: string, model: Raw): DaxReferences {
+  const code = daxCode(text);
+  const tableNames = new Set(tables(model).map(t => String(t.name).toLowerCase()));
+  const out: DaxReferences = { tables: new Set(), whole: new Set(), qualified: [], bare: new Set(), functions: new Set() };
+  // Unquoted names may hold letters of any script.
+  const token = /'((?:[^']|'')*)'|\[((?:[^\]]|\]\])*)\]|([\p{L}_][\p{L}\p{N}_.]*)/gu;
+  let pendingTable: string | undefined;
+  for (const match of code.matchAll(token)) {
+    const after = code.slice((match.index ?? 0) + match[0].length);
+    if (match[1] !== undefined) {
+      const name = match[1].replace(/''/g, "'").toLowerCase();
+      out.tables.add(name);
+      pendingTable = /^\s*\[/.test(after) ? name : undefined;
+      if (pendingTable === undefined) out.whole.add(name);
+    } else if (match[2] !== undefined) {
+      const name = match[2].replace(/]]/g, ']').toLowerCase();
+      if (pendingTable !== undefined) out.qualified.push({ table: pendingTable, name });
+      else out.bare.add(name);
+      pendingTable = undefined;
+    } else {
+      const word = match[3]!;
+      pendingTable = undefined;
+      if (/^\s*\(/.test(after)) out.functions.add(word.toUpperCase());
+      else if (tableNames.has(word.toLowerCase())) {
+        out.tables.add(word.toLowerCase());
+        if (/^\s*\[/.test(after)) pendingTable = word.toLowerCase();
+        else out.whole.add(word.toLowerCase());
+      }
+    }
+  }
+  return out;
+}
+
+/** Tables a role's row filter reaches: the filtered tables, and the tables their filters flow to through relationships. */
+function rowSecuredTables(model: Raw): Set<string> {
+  const reached = new Set<string>();
+  for (const role of list(model.roles)) {
+    for (const permission of list(role.tablePermissions)) {
+      if ((str(permission.filterExpression) ?? '').trim() !== '') reached.add(String(permission.name).toLowerCase());
+    }
+  }
+  // A filter flows from the one side to the many side, and back when a relationship filters both ways. Inactive
+  // relationships count too: an expression may turn one on.
+  let grew = reached.size > 0;
+  while (grew) {
+    grew = false;
+    for (const r of list(model.relationships)) {
+      const from = String(r.fromTable).toLowerCase();
+      const to = String(r.toTable).toLowerCase();
+      const both = r.crossFilteringBehavior === 'bothDirections' || r.securityFilteringBehavior === 'bothDirections' || r.fromCardinality === 'one' || r.toCardinality === 'many';
+      if (reached.has(to) && !reached.has(from)) {
+        reached.add(from);
+        grew = true;
+      }
+      if (both && reached.has(from) && !reached.has(to)) {
+        reached.add(to);
+        grew = true;
+      }
+    }
+  }
+  return reached;
+}
+
+/** Columns a role hides (column-level security), as `table\u0000column` in lower case, and tables a role hides. */
+function objectSecured(model: Raw): { columns: Set<string>; tables: Set<string> } {
+  const columns = new Set<string>();
+  const hiddenTables = new Set<string>();
+  for (const role of list(model.roles)) {
+    for (const permission of list(role.tablePermissions)) {
+      const table = String(permission.name).toLowerCase();
+      if (permission.metadataPermission === 'none') hiddenTables.add(table);
+      // Only an explicit "read" leaves a listed column visible; anything else counts as hidden.
+      for (const column of list(permission.columnPermissions)) {
+        if (column.metadataPermission !== 'read') columns.add(`${table}\u0000${String(column.name).toLowerCase()}`);
+      }
+    }
+  }
+  return { columns, tables: hiddenTables };
+}
+
+interface Reach {
+  tables: Set<string>;
+  columns: Set<string>;
+  measures: Set<Raw>;
+  calculatedColumns: Set<Raw>;
+  calculationItems: Set<Raw>;
+}
+
+function emptyReach(): Reach {
+  return { tables: new Set(), columns: new Set(), measures: new Set(), calculatedColumns: new Set(), calculationItems: new Set() };
+}
+
+/**
+ * Everything an expression depends on, following the measures, calculated columns and calculation items it names into
+ * their own expressions. `home` is the table a calculated column belongs to. `[Name]` without a table may be a
+ * measure, a column of `home`, or (in an iterator) a column of any table the expression names: all of them count.
+ * A whole table named as an argument counts with all its columns.
+ */
+function expressionReach(model: Raw, text: string, home: Raw | undefined, reach: Reach = emptyReach()): Reach {
+  const refs = daxReferences(text, model);
+  const visitColumn = (table: Raw, column: Raw) => {
+    reach.tables.add(String(table.name).toLowerCase());
+    reach.columns.add(`${String(table.name).toLowerCase()}\u0000${String(column.name).toLowerCase()}`);
+    if (isCalculated(column) && !reach.calculatedColumns.has(column)) {
+      reach.calculatedColumns.add(column);
+      expressionReach(model, str(column.expression) ?? '', table, reach);
+    }
+  };
+  const visitMeasure = (measure: Raw) => {
+    if (reach.measures.has(measure)) return;
+    reach.measures.add(measure);
+    for (const text of [measure.expression, asObject(measure.formatStringDefinition).expression, asObject(measure.detailRowsDefinition).expression]) {
+      const dax = str(text);
+      if (dax) expressionReach(model, dax, undefined, reach);
+    }
+  };
+  const visitTable = (table: Raw) => {
+    reach.tables.add(String(table.name).toLowerCase());
+    // A calculation group applies its items to the measures it is filtered with.
+    for (const item of list(asObject(table.calculationGroup).calculationItems)) {
+      if (reach.calculationItems.has(item)) continue;
+      reach.calculationItems.add(item);
+      for (const text of [item.expression, asObject(item.formatStringDefinition).expression]) {
+        const dax = str(text);
+        if (dax) expressionReach(model, dax, undefined, reach);
+      }
+    }
+  };
+  const named = [...refs.tables].map(name => findTable(model, name)).filter((t): t is Raw => t !== undefined);
+  for (const name of refs.tables) reach.tables.add(name);
+  for (const table of named) visitTable(table);
+  for (const name of refs.whole) {
+    const table = findTable(model, name);
+    if (table) for (const column of list(table.columns)) visitColumn(table, column);
+  }
+  for (const { table: tableName, name } of refs.qualified) {
+    const table = findTable(model, tableName);
+    if (!table) continue;
+    const column = findIn(list(table.columns), name);
+    if (column) visitColumn(table, column);
+    const measure = findIn(list(table.measures), name);
+    if (measure) visitMeasure(measure);
+  }
+  for (const name of refs.bare) {
+    for (const { measure } of allMeasures(model).filter(m => same(String(m.measure.name), name))) visitMeasure(measure);
+    for (const table of home ? [home, ...named] : named) {
+      const column = findIn(list(table.columns), name);
+      if (column) visitColumn(table, column);
+    }
+  }
+  return reach;
+}
+
+/** The measures, calculated columns and calculation items the row filters of the security roles depend on. */
+function rowFilterDependencies(model: Raw): Set<Raw> {
+  const reach = emptyReach();
+  for (const role of list(model.roles)) {
+    for (const permission of list(role.tablePermissions)) {
+      const text = str(permission.filterExpression);
+      if (text && text.trim() !== '') expressionReach(model, text, findTable(model, String(permission.name)), reach);
+    }
+  }
+  return new Set([...reach.measures, ...reach.calculatedColumns, ...reach.calculationItems]);
+}
+
+/**
+ * Scalar functions that work on the current row only. A calculated column in a table a row filter reaches may use
+ * these and its own columns: then it shows nothing its row does not already show.
+ */
+const ROW_FUNCTIONS = new Set(
+  (
+    'IF SWITCH AND OR NOT TRUE FALSE BLANK ISBLANK ISERROR IFERROR COALESCE DIVIDE ROUND ROUNDUP ROUNDDOWN MROUND INT TRUNC ' +
+    'ABS SIGN MOD QUOTIENT POWER SQRT EXP LN LOG LOG10 CEILING FLOOR ISEVEN ISODD CURRENCY FIXED FORMAT VALUE CONVERT LEFT ' +
+    'RIGHT MID LEN UPPER LOWER TRIM CONCATENATE COMBINEVALUES SUBSTITUTE REPLACE SEARCH FIND EXACT CONTAINSSTRING ' +
+    'CONTAINSSTRINGEXACT UNICHAR UNICODE REPT ISNUMBER ISTEXT ISNONTEXT ISLOGICAL DATE TIME DATEVALUE TIMEVALUE YEAR MONTH ' +
+    'DAY HOUR MINUTE SECOND WEEKDAY WEEKNUM ISOWEEKNUM QUARTER EOMONTH EDATE DATEDIFF YEARFRAC NETWORKDAYS TODAY NOW ' +
+    'UTCTODAY UTCNOW RELATED'
+  ).split(' '),
+);
+
+/**
+ * Tables a calculated column of `home` may reach with RELATED and still stay in its own row: the one side of an active
+ * many-to-one relationship from it. A row filter on that table flows to `home`, so the related row is one the person
+ * may see whenever they see the row of `home`.
+ */
+function relatedTables(model: Raw, home: Raw): Set<string> {
+  const out = new Set<string>();
+  for (const r of list(model.relationships)) {
+    if (r.isActive === false || r.fromCardinality === 'one' || r.toCardinality === 'many') continue;
+    if (same(String(r.fromTable), String(home.name))) out.add(String(r.toTable).toLowerCase());
+  }
+  return out;
+}
+
+/** What a security role keeps from someone that a reach touches, as a phrase, or undefined. */
+function securedIn(model: Raw, reach: Reach, securedTables: ReadonlySet<string>): string | undefined {
+  const objects = objectSecured(model);
+  if ([...reach.columns].some(c => objects.columns.has(c))) return 'a column that column-level security hides';
+  if ([...reach.tables].some(t => objects.tables.has(t))) return 'a table a security role hides';
+  if ([...reach.tables].some(t => securedTables.has(t))) return 'a table that row-level security filters';
+  return undefined;
+}
+
+/**
+ * Why a calculated column could show rows or columns a security role keeps from someone, or undefined. A calculated
+ * column is computed at refresh, without row-level security, and its values are then visible to everyone who sees its
+ * row. So, in a model with security roles, it may read a table a row filter reaches only when it stays in its own
+ * row: columns of its own table (and RELATED to a table its rows belong to) and row functions only. It never copies a
+ * column column-level security hides, or a table a role hides.
+ */
+function calculatedColumnLeak(model: Raw, table: Raw, expression: string, securedTables: ReadonlySet<string>): string | undefined {
+  const objects = objectSecured(model);
+  if (securedTables.size === 0 && objects.columns.size === 0 && objects.tables.size === 0) return undefined;
+  const reach = expressionReach(model, expression, table);
+  // The column is evaluated over its own table, named or not.
+  reach.tables.add(String(table.name).toLowerCase());
+  const what = securedIn(model, reach, securedTables);
+  if (!what) return undefined;
+  const tableName = String(table.name).toLowerCase();
+  const refs = daxReferences(expression, model);
+  const related = refs.functions.has('RELATED') ? relatedTables(model, table) : new Set<string>();
+  const ownRow =
+    what === 'a table that row-level security filters' &&
+    reach.measures.size === 0 &&
+    reach.calculationItems.size === 0 &&
+    refs.whole.size === 0 &&
+    [...reach.tables].every(t => t === tableName || related.has(t)) &&
+    [...refs.functions].every(f => ROW_FUNCTIONS.has(f)) &&
+    [...refs.bare].every(name => findIn(list(table.columns), name));
+  if (ownRow) return undefined;
+  return `The calculated column reads ${what}. A calculated column is computed without row-level security, so it could show rows or values a role keeps from someone; this server only adds or changes one there when it uses nothing but its own row (columns of its own table, RELATED, and row functions such as IF, DIVIDE or FORMAT). Change it in Power BI Desktop.`;
+}
+
+/** Calculated tables of the model with their DAX: computed at refresh without row-level security, like columns. */
+function calculatedTables(model: Raw): Array<{ table: Raw; expression: string }> {
+  const out: Array<{ table: Raw; expression: string }> = [];
+  for (const table of tables(model)) {
+    for (const partition of list(table.partitions)) {
+      const source = asObject(partition.source);
+      const expression = str(source.expression);
+      if (source.type === 'calculated' && expression) out.push({ table, expression });
+    }
+  }
+  return out;
+}
+
+/**
+ * Rows that would make a calculated column or table already in the model read what a security role keeps from
+ * someone: by changing a measure, calculated column or calculation item it uses, or a relationship that makes a table
+ * it reads filtered. Each such row gets a reason.
+ */
+function indirectLeaks(model: Raw, changed: Map<Raw, number>, relationshipRows: number[], securedBefore: ReadonlySet<string>, secured: ReadonlySet<string>, own: ReadonlySet<Raw>): Array<{ index: number; reason: string }> {
+  const problems: Array<{ index: number; reason: string }> = [];
+  const newlySecured = [...secured].filter(t => !securedBefore.has(t));
+  const users: Array<{ label: string; reach: Reach; leak: () => string | undefined }> = [];
+  for (const table of tables(model)) {
+    for (const column of list(table.columns)) {
+      if (!isCalculated(column) || own.has(column)) continue;
+      const expression = str(column.expression) ?? '';
+      users.push({ label: `the calculated column '${String(table.name)}'[${String(column.name)}]`, reach: expressionReach(model, expression, table), leak: () => calculatedColumnLeak(model, table, expression, secured) });
+    }
+  }
+  for (const { table, expression } of calculatedTables(model)) {
+    const reach = expressionReach(model, expression, undefined);
+    users.push({ label: `the calculated table "${String(table.name)}"`, reach, leak: () => securedIn(model, reach, secured) });
+  }
+  for (const user of users) {
+    const uses = [...user.reach.measures, ...user.reach.calculatedColumns, ...user.reach.calculationItems].filter(o => changed.has(o)).map(o => changed.get(o)!);
+    const viaRelationship = relationshipRows.length > 0 && [...user.reach.tables].some(t => newlySecured.includes(t));
+    if (uses.length === 0 && !viaRelationship) continue;
+    if (!user.leak()) continue;
+    const reason = `With this change, ${user.label} would read what a security role keeps from someone. It is computed without row-level security, so this server does not make that change; change it in Power BI Desktop.`;
+    for (const index of new Set([...uses, ...(viaRelationship ? relationshipRows : [])])) problems.push({ index, reason });
+  }
+  return problems;
+}
+
 /** Every DAX expression in the model with a label, editable or not. */
 function allExpressions(model: Raw, except?: Raw): Array<{ text: string; label: string }> {
   return [
@@ -542,7 +870,18 @@ interface ChangeState {
   notes: Set<string>;
   /** New names given in this call: Power BI does not know them yet, so a DAX check cannot use them. */
   renamed: string[];
+  /** Measures and calculated columns a role's row filter depends on: their expressions are never changed. */
+  rowFilterDependencies: Set<Raw>;
+  /** Calculated columns made or given a new expression in this call, checked against security when all rows are in. */
+  calculated: Array<{ table: Raw; column: Raw; index: number }>;
+  /** Measures, calculated columns and calculation items whose DAX this call sets, by the row that sets it last. */
+  changed: Map<Raw, number>;
+  /** Rows that make or change a relationship. */
+  relationshipRows: number[];
 }
+
+const ROW_FILTER_DEPENDENCY =
+  'A row-level security role depends on it (directly or through other measures and columns), so changing its expression could change what the role lets people see. This server never changes that; change it in Power BI Desktop.';
 
 const REPORT_NAME_NOTE =
   'Report visuals that use a renamed field show an error until the field is chosen again in the report.';
@@ -561,6 +900,7 @@ function applyChange(state: ChangeState, change: ModelChange, index: number): Ap
       setText(measure, 'description', change.description);
       setFlag(measure, 'isHidden', change.isHidden);
       ensureList(table, 'measures').push(measure);
+      state.changed.set(measure, index);
       state.checks.push({ kind: 'measure', table: String(table.name), name: change.name, expression: change.expression, index });
       return { action: change.action, object: `[${change.name}]` };
     }
@@ -587,7 +927,11 @@ function applyChange(state: ChangeState, change: ModelChange, index: number): Ap
         state.renamed.push(change.newName);
         state.notes.add(REPORT_NAME_NOTE);
       }
-      if (change.expression !== undefined) measure.expression = change.expression;
+      if (change.expression !== undefined) {
+        if (state.rowFilterDependencies.has(measure) && change.expression !== str(measure.expression)) throw new Error(ROW_FILTER_DEPENDENCY);
+        measure.expression = change.expression;
+        state.changed.set(measure, index);
+      }
       setText(measure, 'formatString', change.formatString);
       setText(measure, 'displayFolder', change.displayFolder);
       setText(measure, 'description', change.description);
@@ -640,6 +984,7 @@ function applyChange(state: ChangeState, change: ModelChange, index: number): Ap
       setFlag(column, 'isHidden', change.isHidden);
       if (change.summarizeBy) column.summarizeBy = change.summarizeBy;
       ensureList(table, 'columns').push(column);
+      state.calculated.push({ table, column, index });
       state.checks.push({ kind: 'column', table: String(table.name), name: change.name, expression: change.expression, index });
       state.notes.add(RECALC_NOTE);
       return { action: change.action, object: `'${String(table.name)}'[${change.name}]` };
@@ -651,7 +996,10 @@ function applyChange(state: ChangeState, change: ModelChange, index: number): Ap
       if (column.type === 'rowNumber') throw new Error('That column is internal to Power BI and cannot be changed.');
       if (change.expression !== undefined) {
         if (!isCalculated(column)) throw new Error('Only a calculated column has a DAX expression; this is a data column.');
+        if (state.rowFilterDependencies.has(column) && change.expression !== str(column.expression)) throw new Error(ROW_FILTER_DEPENDENCY);
         column.expression = change.expression;
+        state.calculated.push({ table, column, index });
+        state.changed.set(column, index);
         state.notes.add(RECALC_NOTE);
       }
       if (change.newName !== undefined && !same(change.newName, String(column.name))) {
@@ -698,6 +1046,7 @@ function applyChange(state: ChangeState, change: ModelChange, index: number): Ap
       return { action: change.action, object: `'${String(table.name)}'` };
     }
     case 'create_relationship': {
+      state.relationshipRows.push(index);
       const from = requireTable(model, change.fromTable);
       const to = requireTable(model, change.toTable);
       const fromColumn = findIn(list(from.columns), change.fromColumn);
@@ -721,6 +1070,7 @@ function applyChange(state: ChangeState, change: ModelChange, index: number): Ap
       return { action: change.action, object: relationshipLabel(relationship) };
     }
     case 'update_relationship': {
+      state.relationshipRows.push(index);
       const relationship = findRelationship(model, change);
       if (!relationship) throw new Error('There is no such relationship in the model.');
       const narrows = (change.isActive === false && relationship.isActive !== false) || (change.crossFilteringBehavior === 'oneDirection' && relationship.crossFilteringBehavior === 'bothDirections');
@@ -810,7 +1160,9 @@ function applyChange(state: ChangeState, change: ModelChange, index: number): Ap
         item = { name: change.name, ordinal: items.reduce((max, i) => Math.max(max, typeof i.ordinal === 'number' ? i.ordinal : -1), -1) + 1 };
         items.push(item);
       }
+      if (state.rowFilterDependencies.has(item) && (change.expression !== str(item.expression) || change.formatStringExpression !== undefined)) throw new Error(ROW_FILTER_DEPENDENCY);
       item.expression = change.expression;
+      state.changed.set(item, index);
       if (change.ordinal !== undefined) item.ordinal = change.ordinal;
       if (change.formatStringExpression !== undefined) {
         if (change.formatStringExpression.trim() === '') delete item.formatStringDefinition;
@@ -827,7 +1179,10 @@ function applyChange(state: ChangeState, change: ModelChange, index: number): Ap
       const item = findIn(items, change.name);
       if (!item) throw new Error(`There is no calculation item "${change.name}" in "${change.group}".`);
       if (items.length === 1) throw new Error('A calculation group keeps at least one item.');
+      if (state.rowFilterDependencies.has(item)) throw new Error(ROW_FILTER_DEPENDENCY);
       calculationGroup.calculationItems = items.filter(i => i !== item);
+      // What uses the group now gets another item (or none) where it chose this one: check it like a changed item.
+      for (const rest of list(calculationGroup.calculationItems)) state.changed.set(rest, index);
       return { action: change.action, object: `'${String(group.name)}' ${String(item.name)}` };
     }
   }
@@ -1153,7 +1508,18 @@ export async function changeModel(
   const definition = await readDefinition(client, input.workspaceId, input.datasetId);
   const asRead = definitionFingerprint(definition);
   const before = protectedView(definition.model, new Set());
-  const state: ChangeState = { model: definition.model, checks: [], newTables: new Set(), notes: new Set(), renamed: [] };
+  const state: ChangeState = {
+    model: definition.model,
+    checks: [],
+    newTables: new Set(),
+    notes: new Set(),
+    renamed: [],
+    rowFilterDependencies: rowFilterDependencies(definition.model),
+    calculated: [],
+    changed: new Map(),
+    relationshipRows: [],
+  };
+  const securedBefore = rowSecuredTables(definition.model);
   const applied: Applied[] = [];
   const problems: Array<{ index: number; reason: string }> = [];
   input.items.forEach((change, index) => {
@@ -1163,6 +1529,20 @@ export async function changeModel(
       problems.push({ index, reason: error instanceof Error ? error.message : String(error) });
     }
   });
+  // A calculated column is computed without row-level security: checked once every row is in, so a measure or
+  // relationship made later in the call counts too.
+  const secured = new Set([...securedBefore, ...rowSecuredTables(definition.model)]);
+  for (const { table, column, index } of state.calculated) {
+    if (problems.some(p => p.index === index)) continue;
+    const leak = calculatedColumnLeak(definition.model, table, str(column.expression) ?? '', secured);
+    if (leak) problems.push({ index, reason: leak });
+  }
+  // Calculated columns and tables already in the model, through what this call changes under them.
+  const own = new Set(state.calculated.map(c => c.column));
+  for (const problem of indirectLeaks(definition.model, state.changed, state.relationshipRows, securedBefore, secured, own)) {
+    if (!problems.some(p => p.index === problem.index)) problems.push(problem);
+  }
+  problems.sort((a, b) => a.index - b.index);
   if (problems.length > 0) refused(problems);
 
   // The guard: nothing this server never changes may differ. A new table can only be a calculation group, and only
