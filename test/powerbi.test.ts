@@ -246,7 +246,7 @@ describe('powerbi_model_columns', () => {
           ]),
         ),
       'EVALUATE INFO.VIEW.RELATIONSHIPS()': () =>
-        Response.json(rows([{ '[Name]': 'r1', '[FromTable]': 'Sales', '[FromColumn]': 'OrderDate', '[ToTable]': 'Date', '[ToColumn]': 'Date', '[IsActive]': true }])),
+        Response.json(rows([{ '[Name]': 'r1', '[FromTable]': 'Sales', '[FromColumn]': 'OrderDate', '[ToTable]': 'Date', '[ToColumn]': 'Date', '[IsActive]': true, '[FromCardinality]': 'Many', '[ToCardinality]': 'One', '[CrossFilteringBehavior]': 'OneDirection' }])),
     });
     const result = await gw.callTool('model_columns', { datasetId: D });
     expect(result.isError, texts(result).join(' ')).toBeUndefined();
@@ -262,8 +262,9 @@ describe('powerbi_model_columns', () => {
         },
         { name: 'Date', columns: ['Date'], measures: [] },
       ],
-      relationships: [{ fromTable: 'Sales', fromColumn: 'OrderDate', toTable: 'Date', toColumn: 'Date', isActive: true }],
+      relationships: [{ fromTable: 'Sales', fromColumn: 'OrderDate', fromCardinality: 'Many', toTable: 'Date', toColumn: 'Date', toCardinality: 'One', crossFilteringBehavior: 'OneDirection', isActive: true }],
       measuresListed: true,
+      relationshipsListed: true,
     });
     expect(fetchImpl).toHaveBeenCalledTimes(3);
   });
@@ -272,17 +273,34 @@ describe('powerbi_model_columns', () => {
     const notOffered = byQuery({
       'EVALUATE COLUMNSTATISTICS()': () => Response.json(columnStats),
       'EVALUATE INFO.VIEW.MEASURES()': () => Response.json({ error: { 'pbi.error': { details: [{ detail: { value: "Failed to resolve name 'INFO.VIEW.MEASURES'." } }] } } }, { status: 400 }),
+      // Refused inside a 200 answer, as Execute Queries does for some errors.
+      'EVALUATE INFO.VIEW.RELATIONSHIPS()': () => Response.json({ results: [{ error: { code: 'DatasetExecuteQueriesError', 'pbi.error': { details: [{ detail: { value: 'Query (1, 10) Failed to resolve name.' } }] } } }] }),
     });
     const result = await notOffered.gw.callTool('model_columns', { datasetId: D });
     expect(result.isError, texts(result).join(' ')).toBeUndefined();
-    expect(result.structuredContent).toMatchObject({ measuresListed: false, relationships: [], tables: [{ name: 'Sales', measures: [] }, { name: 'Date' }] });
+    expect(result.structuredContent).toMatchObject({ measuresListed: false, relationshipsListed: false, relationships: [], tables: [{ name: 'Sales', measures: [] }, { name: 'Date' }] });
 
-    const throttled = byQuery({
+    const forbidden = byQuery({
       'EVALUATE COLUMNSTATISTICS()': () => Response.json(columnStats),
       'EVALUATE INFO.VIEW.MEASURES()': () => new Response(null, { status: 403 }),
+      'EVALUATE INFO.VIEW.RELATIONSHIPS()': () => Response.json(rows([])),
     });
-    const refused = await throttled.gw.callTool('model_columns', { datasetId: D });
-    expect(refused.isError).toBe(true);
+    expect((await forbidden.gw.callTool('model_columns', { datasetId: D })).isError).toBe(true);
+  });
+
+  it('keeps the measures when only the relationships are refused, and gives a reader no DAX', async () => {
+    const { gw } = byQuery({
+      'EVALUATE COLUMNSTATISTICS()': () => Response.json(columnStats),
+      'EVALUATE INFO.VIEW.MEASURES()': () => Response.json(rows([{ '[Name]': 'Revenue', '[Table]': 'Sales', '[Expression]': '', '[IsHidden]': false }])),
+      'EVALUATE INFO.VIEW.RELATIONSHIPS()': () => Response.json({ error: { message: 'not accepted' } }, { status: 400 }),
+    });
+    const result = await gw.callTool('model_columns', { datasetId: D });
+    expect(result.isError, texts(result).join(' ')).toBeUndefined();
+    expect(result.structuredContent).toMatchObject({
+      measuresListed: true,
+      relationshipsListed: false,
+      tables: [{ name: 'Sales', measures: [{ name: 'Revenue', expression: null }] }, { name: 'Date', measures: [] }],
+    });
   });
 });
 describe('workspaces, reports and models', () => {

@@ -4,7 +4,9 @@
 
 - `powerbi_model_columns` lists measures (format string, folder, description, hidden; the DAX for people with write permission) and relationships too,
   through the `INFO.VIEW` functions over Execute Queries: someone who may only query a model now sees its measures,
-  without permission to change it. `measuresListed` says when Power BI did not offer them.
+  without permission to change it. `measuresListed` and `relationshipsListed` say when Power BI did not list them.
+  The output form gains `tables[].measures`, `relationships`, `measuresListed` and `relationshipsListed`: a client
+  that checks answers against the old form with strict objects needs the new one.
 
 - `powerbi_change_model` reads the model again just before writing and writes nothing when it changed since it was
   read, so a change made meanwhile (to the security roles above all) is not overwritten.
