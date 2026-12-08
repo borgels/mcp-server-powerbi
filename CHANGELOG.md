@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `powerbi_change_model` reads the model again just before writing and writes nothing when it changed since it was
+  read, so a change made meanwhile (to the security roles above all) is not overwritten.
+
 ## 0.3.0
 
 Changing semantic models, partial refreshes and the refresh schedule.

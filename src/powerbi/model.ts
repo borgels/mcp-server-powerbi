@@ -1105,11 +1105,41 @@ function refused(rows: Array<{ index: number; reason: string }>): never {
   );
 }
 
+/** The definition as read, in a form to compare: model.bim canonically, the other parts as sent (sorted by path). */
+function definitionFingerprint(definition: Definition): { bim: string; roles: string; others: string } {
+  return {
+    bim: canonical(definition.bim),
+    roles: canonical(definition.model.roles ?? null),
+    others: canonical(
+      definition.parts
+        .filter(part => part.path !== 'model.bim')
+        .map(part => ({ path: part.path, payload: decode(part.payload) }))
+        .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)),
+    ),
+  };
+}
+
+async function unchangedSinceRead(client: UpstreamClient, workspaceId: string, datasetId: string, asRead: ReturnType<typeof definitionFingerprint>): Promise<void> {
+  let now: ReturnType<typeof definitionFingerprint>;
+  try {
+    now = definitionFingerprint(await readDefinition(client, workspaceId, datasetId));
+  } catch (error) {
+    throw new BatchRefusedError(`Nothing was changed: the model could not be read again just before writing, to see that no one changed it meanwhile. ${(error as Error).message}`);
+  }
+  if (now.roles !== asRead.roles) {
+    throw new BatchRefusedError('Nothing was changed: the model\'s security roles were changed while this call was being checked. Read the model again and send the changes again.');
+  }
+  if (now.bim !== asRead.bim || now.others !== asRead.others) {
+    throw new BatchRefusedError('Nothing was changed: someone changed the model while this call was being checked, and writing now would overwrite that. Read the model again and send the changes again.');
+  }
+}
+
 export async function changeModel(
   client: UpstreamClient,
   input: { workspaceId: string; datasetId: string; items: ModelChange[]; checkDax?: boolean },
 ) {
   const definition = await readDefinition(client, input.workspaceId, input.datasetId);
+  const asRead = definitionFingerprint(definition);
   const before = protectedView(definition.model, new Set());
   const state: ChangeState = { model: definition.model, checks: [], newTables: new Set(), notes: new Set(), renamed: [] };
   const applied: Applied[] = [];
@@ -1158,6 +1188,10 @@ export async function changeModel(
       ].sort((a, b) => a.index - b.index));
     }
   }
+
+  // The whole definition is written back, so a change someone made after it was read (above all to the security
+  // roles) would be overwritten. Read it again just before writing and stop when it differs.
+  await unchangedSinceRead(client, input.workspaceId, input.datasetId, asRead);
 
   definition.bim.model = definition.model;
   const parts = definition.parts.map(part =>
