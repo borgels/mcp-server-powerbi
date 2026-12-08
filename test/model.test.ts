@@ -380,6 +380,58 @@ describe('powerbi_change_model', () => {
     expect(JSON.stringify(c.result)).not.toContain('vendor');
   });
 
+  it('reads the model again just before writing, and writes nothing when it changed meanwhile', async () => {
+    const reads = (second: Record<string, unknown>) => {
+      let n = 0;
+      return router({ [`POST ${MODEL}/getDefinition`]: () => Response.json(definitionAnswer(++n === 1 ? sampleBim() : second)) });
+    };
+    const item = { action: 'create_measure', table: 'Sales', name: 'Margin %', expression: 'DIVIDE([Gross Profit], [Revenue])' };
+
+    const unchanged = reads(sampleBim());
+    const fine = await change([item], unchanged);
+    expect(fine.result.isError, texts(fine.result).join(' ')).toBeUndefined();
+    expect(calls(unchanged, '/getDefinition')).toHaveLength(2);
+    expect(calls(unchanged, '/updateDefinition')).toHaveLength(1);
+
+    const roles = sampleBim();
+    ((roles.model as { roles: Array<{ members: unknown[] }> }).roles[0]!).members.push({ memberName: 'another@example.test' });
+    const rolesChanged = reads(roles);
+    const a = await change([item], rolesChanged);
+    expect(a.result.isError).toBe(true);
+    expect(texts(a.result).join(' ')).toContain('security roles were changed');
+    expect(calls(rolesChanged, '/updateDefinition')).toHaveLength(0);
+
+    const measure = sampleBim();
+    ((measure.model as { tables: Array<{ measures?: Array<Record<string, unknown>> }> }).tables[0]!.measures!).push({ name: 'Someone Else', expression: '1' });
+    const modelChanged = reads(measure);
+    const b = await change([item], modelChanged);
+    expect(texts(b.result).join(' ')).toContain('someone changed the model');
+    expect(calls(modelChanged, '/updateDefinition')).toHaveLength(0);
+
+    // The same model written out differently (indentation, key order) is not a change.
+    let m = 0;
+    const reserialised = router({
+      [`POST ${MODEL}/getDefinition`]: () => {
+        if (++m === 1) return Response.json(definitionAnswer());
+        const answer = definitionAnswer();
+        const bim = sampleBim();
+        const reordered = Object.fromEntries(Object.entries(bim).reverse());
+        answer.definition.parts[0]!.payload = Buffer.from(`﻿${JSON.stringify(reordered, null, 4)}`, 'utf8').toString('base64');
+        return Response.json(answer);
+      },
+    });
+    const same = await change([item], reserialised);
+    expect(same.result.isError, texts(same.result).join(' ')).toBeUndefined();
+
+    let n = 0;
+    const unreadable = router({
+      [`POST ${MODEL}/getDefinition`]: () => (++n === 1 ? Response.json(definitionAnswer()) : Response.json({ errorCode: 'ItemNotFound' }, { status: 404 })),
+    });
+    const c = await change([item], unreadable);
+    expect(texts(c.result).join(' ')).toContain('could not be read again');
+    expect(calls(unreadable, '/updateDefinition')).toHaveLength(0);
+  });
+
   it('refuses unknown objects with a sentence per row, before anything is sent', async () => {
     const { result, fetchImpl } = await change([
       { action: 'update_measure', table: 'Sales', name: 'Nope', expression: '1' },
