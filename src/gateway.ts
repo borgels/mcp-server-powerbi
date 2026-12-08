@@ -56,14 +56,16 @@ export { QUERY_NOT_ACCEPTED } from './powerbi/dax.js';
 
 /**
  * The delegated permissions on the Power BI Service (resource https://analysis.windows.net/powerbi/api) the tools
- * need, for a host's app in Entra: reading workspaces, reports and models, DAX queries (Dataset.Read.All) and starting a
- * refresh (Dataset.ReadWrite.All). A host adds sign-in and offline_access itself.
+ * need, for a host's app in Entra: reading workspaces, reports and models, DAX queries (Dataset.Read.All), starting a
+ * refresh and changing the refresh schedule (Dataset.ReadWrite.All), and reading and changing model definitions through
+ * the Fabric REST API (SemanticModel.ReadWrite.All). A host adds sign-in and offline_access itself.
  */
 export const POWERBI_DELEGATED_PERMISSIONS: readonly string[] = Object.freeze([
   'Workspace.Read.All',
   'Report.Read.All',
   'Dataset.Read.All',
   'Dataset.ReadWrite.All',
+  'SemanticModel.ReadWrite.All',
 ]);
 
 /** The resource the access token is for. */

@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.0
+
+Changing semantic models, partial refreshes and the refresh schedule.
+
+- New read tool `powerbi_model_definition`: how a model is built, read through the Fabric REST API in TMSL form:
+  tables, data and calculated columns, measures with their DAX, format strings, display folders, descriptions,
+  hierarchies, calculation groups, relationships and translation languages. Security roles are only counted; data
+  sources and queries are not shown.
+- New write tool `powerbi_change_model` (batch, up to 50 rows): create, update, rename, move and delete measures;
+  create, update, rename and delete calculated columns; column and table properties; relationships; hierarchies;
+  translations; calculation groups and their items. Every new or changed measure and calculated column is checked by
+  Power BI with a DAX query first, the whole batch is written in one request, and what the server never changes
+  (security roles, data sources, queries, partitions, data columns, perspectives, model settings) is compared before
+  and after.
+- `powerbi_refresh_dataset` can refresh single tables or partitions (`tables`, `type`: an enhanced refresh on a
+  Premium, Premium Per User or Fabric capacity).
+- New write tool `powerbi_update_refresh_schedule`: on or off, days, times, time zone, mail on failure.
+- `POWERBI_DELEGATED_PERMISSIONS` adds `SemanticModel.ReadWrite.All`. `POWERBI_FABRIC_BASE_URL` (default
+  `https://api.fabric.microsoft.com/v1`) and `api.fabric.microsoft.com` in the allowed hosts.
+- The tool catalog's `upstream` entries name `api: 'fabric'` for requests to the Fabric REST API.
+
 ## 0.2.0
 
 Chart-ready data for charts and maps.

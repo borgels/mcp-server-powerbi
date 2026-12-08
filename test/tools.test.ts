@@ -199,6 +199,9 @@ describe('gateway export', () => {
       ['refresh_history', 'read', true],
       ['refresh_schedule', 'read', true],
       ['refresh_dataset', 'write', false],
+      ['update_refresh_schedule', 'destructive', false],
+      ['model_definition', 'read', true],
+      ['change_model', 'destructive', false],
     ]);
     const ajv = new Ajv({ strict: true, allowUnionTypes: true });
     for (const tool of powerbiGatewayTools) {

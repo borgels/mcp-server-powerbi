@@ -1,11 +1,12 @@
 # mcp-server-powerbi
 
-A [Model Context Protocol](https://modelcontextprotocol.io) server for [Microsoft Power BI](https://learn.microsoft.com/en-us/rest/api/power-bi/). It lets an MCP client (Claude or any other MCP-capable assistant) find reports and semantic models, ask the numbers behind them with DAX, follow refreshes and, when enabled, start a refresh.
+A [Model Context Protocol](https://modelcontextprotocol.io) server for [Microsoft Power BI](https://learn.microsoft.com/en-us/rest/api/power-bi/). It lets an MCP client (Claude or any other MCP-capable assistant) find reports and semantic models, ask the numbers behind them with DAX, follow refreshes and, when enabled, change semantic models (measures, calculated columns, relationships, hierarchies, translations, calculation groups), refresh them in whole or in part and change their refresh schedule.
 
 > This is an independent, unofficial project. It is not developed, endorsed or supported by Microsoft. Power BI is a trademark of Microsoft.
 
 - Acts as one person: it uses that person's Microsoft Entra access token (delegated), so their own rights in Power BI and the models' row-level security apply.
-- Read-only by default; the one write (starting a refresh) is opt-in per instance.
+- Read-only by default; writes (model changes, refreshes, the refresh schedule) are opt-in per instance.
+- Model changes are checked by Power BI before they are written (every new or changed DAX expression is run as a query), are written in one request so a batch is carried out together or not at all, and never touch security roles, data sources, queries, partitions or model settings.
 - One access token per server instance; the server does no per-user authorization itself (see [Security model](#security-model)).
 - Two transports: stdio for local clients, stateless streamable HTTP for containers and gateways.
 - Embeddable: the `./gateway` export exposes the same tools, validation, policy and audit to a host application.
@@ -26,7 +27,10 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server for [Microsof
 | `powerbi_query` *(broad)* | One DAX query (`EVALUATE ...`) through Execute Queries. |
 | `powerbi_refresh_history` | The latest refreshes of a model and why one failed. |
 | `powerbi_refresh_schedule` | When a model refreshes automatically. |
-| `powerbi_refresh_dataset` *(write)* | Start a refresh of a model now, without a mail from Power BI. |
+| `powerbi_refresh_dataset` *(write)* | Start a refresh of a model now, without a mail from Power BI: the whole model, or single tables or partitions (enhanced refresh, Premium/PPU/Fabric capacity). |
+| `powerbi_update_refresh_schedule` *(write)* | Change when a model refreshes automatically: on or off, days, times, time zone, mail on failure. |
+| `powerbi_model_definition` | How a model is built: tables, columns (data and calculated, with DAX), measures with DAX, format strings, folders, descriptions, hierarchies, calculation groups, relationships, translation languages. Security roles are only counted; data sources and queries are not shown. |
+| `powerbi_change_model` *(write, batch)* | Up to 50 changes to one model, together or not at all: measures, calculated columns, column and table properties, relationships, hierarchies, translations, calculation groups. |
 
 Every tool answers in a fixed form (`outputSchema`). A DAX answer is `{ columns, rows, rowCount, truncated }`: the column names as Power BI gives them (`Table[Column]`, `[Measure]`) and one array of values per row.
 
@@ -44,12 +48,25 @@ Every tool answers in a fixed form (`outputSchema`). A DAX answer is `{ columns,
 
 Power BI computes every value, subtotals, the rest after a top N and the comparison included, so measures that do not add up (averages, distinct counts, ratios) stay correct. The queries are built from names as in `powerbi_summarize`, run as the signed-in person (row-level security applies) and are listed in `dax`. Execute Queries does not return the model's format strings, so a unit is only given when the caller passes it in `units`.
 
+### Changing a semantic model
+
+`powerbi_change_model` reads the model's definition through the Fabric REST API ([Get Semantic Model Definition](https://learn.microsoft.com/en-us/rest/api/fabric/semanticmodel/items/get-semantic-model-definition), TMSL form), makes the changes in memory and writes the whole definition back in one request ([Update Semantic Model Definition](https://learn.microsoft.com/en-us/rest/api/fabric/semanticmodel/items/update-semantic-model-definition)). Long-running operations are polled until they end (at most 120 seconds by default); a write that has not ended by then is reported as `unknown`. Before anything is written:
+
+- every change is checked against the model: the object exists, a new name is free, a delete or rename leaves nothing broken. A measure or column used by a row-level security filter, column-level security, a calculated table, a KPI or a perspective is not renamed or deleted, because those are never changed here. A column named without its table outside its own table's calculated columns is not renamed. In a model with row-level security, a relationship is never removed, deactivated or narrowed to one direction, since the roles filter through it;
+- every new or changed measure and calculated column is run as a DAX query (`DEFINE MEASURE` / `DEFINE COLUMN`), so Power BI itself checks the expression (it binds every name and checks the syntax; the measures are not computed). A row that uses a name renamed in the same call must go in a call of its own. A row that is not accepted stops the whole call; set `checkDax: false` only when the check cannot run;
+- the parts the server never changes are compared before and after: security roles and their members, data sources, Power Query expressions and parameters, partitions and their queries, the data columns, perspectives and every model property except `discourageImplicitMeasures` (which calculation groups require). Any difference stops the write.
+
+Renaming a measure or column updates references in the model's own DAX, relationships, hierarchies, sorting and translations. Reports in the Power BI service refer to fields by name, so a visual that uses a renamed field must be updated in the report. New calculated columns and calculation groups get their values at the next refresh. Data is never purged (`allowPurgeData` is never set), no table or data column is ever deleted, and `.platform` is never sent.
+
+The answer has one outcome per row, as every batch tool does: all `ok`, all `failed` (Power BI refused the write; nothing changed) or all `unknown` (no answer; read the model before trying again).
+
 ### What Power BI requires
 
-- **Delegated permissions** on the Power BI Service for the app that signs the person in (`Workspace.Read.All`, `Report.Read.All`, `Dataset.Read.All`, and `Dataset.ReadWrite.All` for `powerbi_refresh_dataset`). A service principal is not supported by this server: Execute Queries does not support one against a model with row-level security, and a person's own rights are what should apply.
+- **Delegated permissions** on the Power BI Service for the app that signs the person in (`Workspace.Read.All`, `Report.Read.All`, `Dataset.Read.All`, `Dataset.ReadWrite.All` for refreshes and the refresh schedule, and `SemanticModel.ReadWrite.All` for `powerbi_model_definition` and `powerbi_change_model`). The same access token is used for the Fabric REST API (`api.fabric.microsoft.com`), as Microsoft documents for its own hosted Power BI endpoints on that host. A service principal is not supported by this server: Execute Queries does not support one against a model with row-level security, and a person's own rights are what should apply.
 - **DAX queries** (`powerbi_query`, `powerbi_summarize`, `powerbi_chart_data`, `powerbi_model_columns`) need Read **and Build** permission on the model and the tenant setting *Dataset Execute Queries REST API* (on by default). One query per call, at most 100,000 rows, 1,000,000 values or 15 MB, 120 queries per minute per person ([Microsoft](https://learn.microsoft.com/en-us/rest/api/power-bi/datasets/execute-queries)).
 - **Licence:** Power BI Pro or Premium Per User, unless the content is on a Premium or Fabric capacity (F64 or larger).
-- **Refreshes:** 8 on-demand refreshes per model per day on Pro, 48 on Premium or Fabric capacity.
+- **Refreshes:** 8 on-demand refreshes per model per day on Pro, 48 on Premium or Fabric capacity. Refreshing single tables or partitions (enhanced refresh) needs a Premium, Premium Per User or Fabric capacity.
+- **Model definitions:** Power BI gives and takes a model's definition only from a person with Write permission on the model (Contributor, Member or Admin in the workspace, or Write on the model). A model protected by an encrypted sensitivity label needs the right to remove the label. Push datasets and live connections have no definition to change. Microsoft documents no capacity requirement for the definition API; when Power BI refuses it for a workspace, the tool says so.
 
 ## Quick start
 
@@ -121,7 +138,8 @@ Configuration is read from the environment (see `.env.example`). Invalid numbers
 |---|---|---|
 | `POWERBI_ACCESS_TOKEN` | – | **Required.** A person's Microsoft Entra access token for the Power BI REST API (delegated). |
 | `POWERBI_BASE_URL` | `https://api.powerbi.com/v1.0/myorg` | Base URL of the API. Must be on `api.powerbi.com` (loopback `http` is allowed for local mocks). |
-| `POWERBI_ALLOW_CUSTOM_BASE_URL` | `false` | Allow a base URL outside `api.powerbi.com`. |
+| `POWERBI_FABRIC_BASE_URL` | `https://api.fabric.microsoft.com/v1` | Base URL of the Fabric REST API, used for model definitions. Must be on `api.fabric.microsoft.com`. |
+| `POWERBI_ALLOW_CUSTOM_BASE_URL` | `false` | Allow a base URL outside `api.powerbi.com` and `api.fabric.microsoft.com`. |
 | `POWERBI_TIMEOUT_MS` | `30000` | Timeout per request attempt. |
 | `POWERBI_MAX_CONCURRENCY` | `4` | Maximum concurrent upstream requests. |
 | `POWERBI_MAX_RESPONSE_BYTES` | `10485760` | Largest response body read (at most 100 MB). |
@@ -130,7 +148,7 @@ Configuration is read from the environment (see `.env.example`). Invalid numbers
 
 | Variable | Default | Description |
 |---|---|---|
-| `POWERBI_ENABLE_WRITES` | `false` | Enable the write tool (`powerbi_refresh_dataset`). |
+| `POWERBI_ENABLE_WRITES` | `false` | Enable the write tools (`powerbi_change_model`, `powerbi_refresh_dataset`, `powerbi_update_refresh_schedule`). |
 | `POWERBI_DISABLED_TOOLS` | – | Comma-separated tool names to disable, with or without the `powerbi_` prefix. |
 | `POWERBI_AUDIT_LOG` | – | Path of a JSONL audit log: one record per tool call start, finish and error, with ids in clear text, free text hashed, duration, status and the caller passed by an embedding host. Write tools refuse to run if the log cannot be written. |
 
@@ -235,8 +253,9 @@ on as the API returned them.
 - **One person per instance.** Every call acts with the rights of the configured access token: one person's own rights in Power BI, with row-level security applied to them. Give the app that gets the token only the delegated permissions above.
 - **Per-user authorization belongs in front of the server.** The server checks a single bearer token and does not know the end user. For multi-user use, run it behind an identity-aware gateway that decides which users may call which tools, holds the bearer token, and is the only network path to the server. Hosts can also embed the tools through the `./gateway` module export and pass the caller identity into the audit log.
 - **Tool access is not data access.** A gateway controls who may call which tool; what the person can see is decided by Power BI. `powerbi_query` is marked `broad`: it can read anything in a model the person may query.
-- **Writes are off by default.** The one write tool starts a refresh; it deletes nothing and is annotated as not destructive and not idempotent. Read-only tools get a client that refuses every POST except a DAX query to an `executeQueries` path. When `POWERBI_AUDIT_LOG` is set, a write tool does not run unless its start record is written; without it there is no audit record.
+- **Writes are off by default.** `powerbi_refresh_dataset` starts a refresh; it deletes nothing and is annotated as not destructive. `powerbi_change_model` and `powerbi_update_refresh_schedule` are annotated destructive (a change can delete a measure or overwrite a schedule). Nothing in this server changes security roles, members, sharing, data sources, credentials, gateways or workspace settings, and nothing deletes a model, a report or a workspace. Read-only tools get a client that refuses every POST except a DAX query to an `executeQueries` path and reading a model definition (`getDefinition`). When `POWERBI_AUDIT_LOG` is set, a write tool does not run unless its start record is written; without it there is no audit record.
 - **No answers are kept.** What the API answers is passed on to the caller and never stored or cached, not even briefly in memory: every call asks the API again. Rate limits are handled by retrying within a budget, not by reusing an earlier answer. The conformance test (`test/conformance.test.ts`) flags a cache in `src/`.
+- **Vendor error text is not quoted.** From a Fabric error answer only its `errorCode` is read, and only when it is one of a fixed list the server explains in its own words.
 - **DAX errors are not quoted.** When Power BI refuses a query, the answer says so in our own words (and by status), never with Power BI's message, which can quote data. `powerbi_summarize` builds its query from names: every table, column and measure name and every value is quoted, so input cannot add DAX of its own.
 - **Upstream content is untrusted input.** Data returned by the API may be written by anyone with access to it. Tool results label it as data; clients that combine this server with other tools should treat it accordingly.
 - **The access token stays on the API origin.** Redirects are never followed, the base URL must be `https` on `api.powerbi.com`, and error messages and audit records are redacted (by each instance, with that instance's key) and size-capped. See the threat model above for what is and is not guaranteed.
