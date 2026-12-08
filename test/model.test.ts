@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createPowerbiGateway } from '../src/gateway.js';
+import { createPowerbiGateway, powerbiToolCatalog } from '../src/gateway.js';
 import { PowerbiClient, readOnlyClient } from '../src/powerbi/client.js';
 import { BASE, texts } from './helpers.js';
 import { definitionAnswer, FABRIC, sampleBim, sentDefinition } from './model-fixture.js';
@@ -125,6 +125,63 @@ describe('powerbi_change_model', () => {
     expect(tableOf(bim, 'Sales').partitions).toEqual(tableOf(sampleBim(), 'Sales').partitions);
     const data = result.structuredContent as { ok: number; daxChecked: number };
     expect(data).toMatchObject({ total: 1, ok: 1, failed: 0, unknown: 0, daxChecked: 1 });
+  });
+
+  it('answers with the values each row changed or deleted, as they were before', async () => {
+    const { result } = await change([
+      { action: 'update_measure', table: 'Sales', name: 'Revenue', newName: 'Turnover', formatString: '#,##0.00' },
+      { action: 'update_column', table: 'Sales', name: 'Amount', description: 'Net amount', isHidden: true },
+      { action: 'update_relationship', fromTable: 'Sales', fromColumn: 'CustomerKey', toTable: 'Customer', toColumn: 'CustomerKey', crossFilteringBehavior: 'bothDirections' },
+      { action: 'delete_measure', table: 'Sales', name: 'Gross Profit' },
+      { action: 'set_translation', culture: 'da-DK', objectType: 'measure', table: 'Sales', name: 'Total Cost', caption: 'Omkostninger' },
+      { action: 'create_measure', table: 'Sales', name: 'New One', expression: '1' },
+    ]);
+    expect(result.isError, texts(result).join(' ')).toBeUndefined();
+    const items = (result.structuredContent as { items: Array<{ result: { before?: Record<string, unknown> } }> }).items;
+    // Each row's values are read just before it, after the rows above it (row 0 renamed Revenue).
+    expect(items[0]!.result.before).toEqual({ name: 'Revenue', formatString: '#,##0' });
+    expect(items[1]!.result.before).toEqual({ description: null, isHidden: null });
+    expect(items[2]!.result.before).toEqual({ crossFilteringBehavior: 'oneDirection' });
+    expect(items[3]!.result.before).toEqual({ table: 'Sales', name: 'Gross Profit', expression: '[Turnover] - [Total Cost]', formatString: null, displayFolder: null, description: null, isHidden: null, formatStringExpression: null });
+    expect(items[4]!.result.before).toEqual({ caption: null, description: null, displayFolder: null });
+    expect(items[5]!.result.before).toBeUndefined();
+  });
+
+  it('answers with the whole object for deletes, and the given fields for other updates', async () => {
+    const { result } = await change([
+      { action: 'create_calculated_column', table: 'Sales', name: 'Big', expression: 'Sales[Amount] > 1000', dataType: 'boolean' },
+      { action: 'delete_calculated_column', table: 'Sales', name: 'Big' },
+      { action: 'update_table', table: 'Customer', description: 'Who buys' },
+      { action: 'create_hierarchy', table: 'Customer', name: 'Place', levels: [{ name: 'Region', column: 'Region' }] },
+      { action: 'delete_hierarchy', table: 'Customer', name: 'Place' },
+      { action: 'create_calculation_group', name: 'Scale', items: [{ name: 'Plain', expression: 'SELECTEDMEASURE()' }] },
+      { action: 'set_calculation_item', group: 'Scale', name: 'Plain', expression: 'SELECTEDMEASURE() * 1' },
+      { action: 'set_calculation_item', group: 'Scale', name: 'Double', expression: 'SELECTEDMEASURE() * 2' },
+      { action: 'delete_calculation_item', group: 'Scale', name: 'Double' },
+      { action: 'update_measure', table: 'Sales', name: 'Revenue', moveToTable: 'Customer' },
+    ]);
+    expect(result.isError, texts(result).join(' ')).toBeUndefined();
+    const before = (result.structuredContent as { items: Array<{ result: { before?: Record<string, unknown> } }> }).items.map(i => i.result.before);
+    expect(before[0]).toBeUndefined();
+    expect(before[1]).toMatchObject({ table: 'Sales', name: 'Big', dataType: 'boolean', expression: 'Sales[Amount] > 1000', summarizeBy: null, dataCategory: null, sortByColumn: null });
+    expect(before[2]).toEqual({ description: null });
+    expect(before[4]).toMatchObject({ table: 'Customer', name: 'Place', levels: 'Region: Region' });
+    expect(before[5]).toBeUndefined();
+    expect(before[6]).toMatchObject({ expression: 'SELECTEDMEASURE()' });
+    expect(before[7]).toEqual({ expression: null });
+    expect(before[8]).toMatchObject({ expression: 'SELECTEDMEASURE() * 2' });
+    expect(before[9]).toEqual({ table: 'Sales' });
+  });
+
+  it('gives no values before when the call is refused, and logs only names per row', async () => {
+    const { result } = await change([
+      { action: 'update_measure', table: 'Sales', name: 'Revenue', description: 'x' },
+      { action: 'update_measure', table: 'Sales', name: 'Nope', description: 'y' },
+    ]);
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result.structuredContent ?? {})).not.toContain('"before"');
+    const entry = powerbiToolCatalog.find(t => t.name === 'change_model') as { batch?: { itemLogFields: readonly string[] } };
+    expect(entry.batch?.itemLogFields).toEqual(['action', 'table', 'name', 'group']);
   });
 
   it('renames a measure and updates the measures and translations that refer to it', async () => {

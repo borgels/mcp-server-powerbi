@@ -189,7 +189,16 @@ export const changeModelInputShape = {
 };
 
 export const changeModelOutputShape = {
-  ...batchOutputShape(z.strictObject({ action: z.string(), object: z.string() })),
+  ...batchOutputShape(
+    z.strictObject({
+      action: z.string(),
+      object: z.string(),
+      before: z
+        .record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()]))
+        .optional()
+        .describe('For a row that changed or deleted something: the values it had before (null when it had none), to say what changed or undo it by hand.'),
+    }),
+  ),
   daxChecked: z.number().int().describe('Measures and calculated columns Power BI checked before the write.'),
   notes: z.array(z.string()).describe('What to do next, e.g. refresh the model for new calculated columns.'),
 };
@@ -848,6 +857,103 @@ function protectedView(model: Raw, newTables: ReadonlySet<string>): string {
 interface Applied {
   action: string;
   object: string;
+  /** What the row changed or deleted, as it was before: so the caller can say what changed and undo it by hand. */
+  before?: Record<string, string | number | boolean | null>;
+}
+
+type Scalar = string | number | boolean | null;
+
+function scalar(value: unknown): Scalar {
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return value;
+  return str(value);
+}
+
+/** The values of `keys` on an object, as they are now (an absent value as null). */
+function valuesOf(object: Raw, keys: readonly string[]): Record<string, Scalar> {
+  return Object.fromEntries(keys.map(key => [key, scalar(object[key])]));
+}
+
+const OBJECT_KEYS = ['expression', 'formatString', 'displayFolder', 'description', 'isHidden'] as const;
+
+/**
+ * The object a row changes or deletes, and its values before the row: for an update the fields the row gives, for a
+ * delete the whole object. Undefined for a row that makes something new (set_calculation_item on a new item gives
+ * `expression: null`, so it reads the same as an update) or names something that is not there (the row itself then
+ * says so). Read before the row is applied.
+ */
+function beforeValues(model: Raw, change: ModelChange): Record<string, Scalar> | undefined {
+  /** The fields an update row gives, as the object's own keys. */
+  const given = (keys: readonly string[]) => keys.filter(key => (change as Record<string, unknown>)[key] !== undefined);
+  switch (change.action) {
+    case 'update_measure':
+    case 'delete_measure': {
+      const table = findTable(model, change.table);
+      const measure = table ? findIn(list(table.measures), change.name) : undefined;
+      if (!table || !measure) return undefined;
+      if (change.action === 'delete_measure') return { table: String(table.name), name: String(measure.name), ...valuesOf(measure, OBJECT_KEYS), formatStringExpression: scalar(asObject(measure.formatStringDefinition).expression) };
+      return {
+        ...(change.newName !== undefined ? { name: String(measure.name) } : {}),
+        ...(change.moveToTable !== undefined ? { table: String(table.name) } : {}),
+        ...valuesOf(measure, given(OBJECT_KEYS)),
+      };
+    }
+    case 'update_column':
+    case 'delete_calculated_column': {
+      const table = findTable(model, change.table);
+      const column = table ? findIn(list(table.columns), change.name) : undefined;
+      if (!table || !column) return undefined;
+      if (change.action === 'delete_calculated_column') return { table: String(table.name), name: String(column.name), dataType: scalar(column.dataType), ...valuesOf(column, [...OBJECT_KEYS, 'summarizeBy', 'dataCategory', 'sortByColumn']) };
+      return {
+        ...(change.newName !== undefined ? { name: String(column.name) } : {}),
+        ...valuesOf(column, given([...OBJECT_KEYS, 'summarizeBy', 'dataCategory', 'sortByColumn'])),
+      };
+    }
+    case 'update_table': {
+      const table = findTable(model, change.table);
+      return table ? valuesOf(table, given(['description', 'isHidden'])) : undefined;
+    }
+    case 'update_relationship':
+    case 'delete_relationship': {
+      const relationship = findRelationship(model, change);
+      if (!relationship) return undefined;
+      const all = {
+        crossFilteringBehavior: typeof relationship.crossFilteringBehavior === 'string' ? relationship.crossFilteringBehavior : 'oneDirection',
+        isActive: relationship.isActive !== false,
+      };
+      if (change.action === 'update_relationship') return Object.fromEntries(Object.entries(all).filter(([key]) => (change as Record<string, unknown>)[key] !== undefined));
+      return {
+        ...all,
+        fromCardinality: typeof relationship.fromCardinality === 'string' ? relationship.fromCardinality : 'many',
+        toCardinality: typeof relationship.toCardinality === 'string' ? relationship.toCardinality : 'one',
+      };
+    }
+    case 'delete_hierarchy': {
+      const table = findTable(model, change.table);
+      const hierarchy = table ? findIn(list(table.hierarchies), change.name) : undefined;
+      if (!hierarchy) return undefined;
+      return { table: String(table!.name), name: String(hierarchy.name), levels: list(hierarchy.levels).map(l => `${String(l.name)}: ${String(l.column)}`).join('; '), ...valuesOf(hierarchy, ['displayFolder', 'description', 'isHidden']) };
+    }
+    case 'set_calculation_item':
+    case 'delete_calculation_item': {
+      const group = findTable(model, change.group);
+      const item = group ? findIn(list(asObject(group.calculationGroup).calculationItems), change.name) : undefined;
+      if (!item) return change.action === 'set_calculation_item' ? { expression: null } : undefined;
+      return { expression: scalar(item.expression), formatStringExpression: scalar(asObject(item.formatStringDefinition).expression), ordinal: scalar(item.ordinal) };
+    }
+    case 'set_translation': {
+      const culture = list(model.cultures).find(c => String(c.name).toLowerCase() === change.culture.toLowerCase());
+      const table = culture ? cultureTable(model, culture, change.table, false) : undefined;
+      const kind = change.objectType === 'column' ? 'columns' : change.objectType === 'measure' ? 'measures' : 'hierarchies';
+      const entry = table && change.objectType !== 'table' ? findIn(list(table[kind]), change.name ?? '') : table;
+      return {
+        caption: entry ? scalar(entry.translatedCaption) : null,
+        description: entry ? scalar(entry.translatedDescription) : null,
+        ...(change.objectType !== 'table' ? { displayFolder: entry ? scalar(entry.translatedDisplayFolder) : null } : {}),
+      };
+    }
+    default:
+      return undefined;
+  }
 }
 
 interface DaxCheck {
@@ -1534,7 +1640,9 @@ export async function changeModel(
   const problems: Array<{ index: number; reason: string }> = [];
   input.items.forEach((change, index) => {
     try {
-      applied.push(applyChange(state, change, index));
+      const before = beforeValues(state.model, change);
+      const result = applyChange(state, change, index);
+      applied.push(before ? { ...result, before } : result);
     } catch (error) {
       problems.push({ index, reason: error instanceof Error ? error.message : String(error) });
     }

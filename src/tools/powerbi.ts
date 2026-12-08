@@ -444,9 +444,9 @@ export const POWERBI_TOOLS: ToolDefinition[] = [
     inputShape: { workspaceId: modelWorkspaceIdInput, datasetId: datasetIdInput, ...changeModelInputShape },
     outputShape: changeModelOutputShape,
     annotations: WRITE_TOOL_ANNOTATIONS,
-    returnsUpstreamContent: false,
+    returnsUpstreamContent: true,
     summary: 'Changed the semantic model.',
-    batch: { maxItems: MAX_MODEL_CHANGES, itemLogFields: ['action'] },
+    batch: { maxItems: MAX_MODEL_CHANGES, itemLogFields: ['action', 'table', 'name', 'group'] },
     upstream: [
       ...GET_DEFINITION,
       ...EXECUTE_QUERIES,
