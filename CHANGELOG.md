@@ -10,7 +10,6 @@
 - `powerbi_change_model` answers with `before` per row: the values a change or delete replaced, so the caller can say
   what changed and undo it by hand. The answer is now marked as content from the model (`returnsUpstreamContent`).
   `itemLogFields` adds `table`, `name` and `group`.
-
 - `powerbi_change_model` reads the model again just before writing and writes nothing when it changed since it was
   read, so a change made meanwhile (to the security roles above all) is not overwritten.
 - `powerbi_change_model` no longer widens row-level security indirectly: it refuses to change the expression of a
