@@ -268,7 +268,7 @@ describe('powerbi_change_model', () => {
     ]);
     expect(result.isError, texts(result).join(' ')).toBeUndefined();
     const queries = calls(fetchImpl, '/executeQueries').map(([, init]) => JSON.parse(String(init.body)).queries[0].query as string);
-    const measureQuery = queries.find(q => q.includes('MEASURE'))!;
+    const measureQuery = queries.find(q => q.includes('EVALUATE FILTER'))!;
     expect(measureQuery).toContain("COLUMN 'Sales'[Margin] = Sales[Amount] - Sales[Cost]");
     expect(measureQuery).toContain("IFERROR('Sales'[Total Margin], BLANK())");
     expect(measureQuery).toContain('FALSE()');
@@ -305,6 +305,39 @@ describe('powerbi_change_model', () => {
     expect(text).not.toContain('Row 1');
   });
 
+  it('sees a column named without its table after a DAX keyword, and multi-line row-level security', async () => {
+    const bim = sampleBim();
+    const model = bim.model as { roles: Array<{ tablePermissions: Array<Record<string, unknown>> }>; tables: Array<{ columns: Array<Record<string, unknown>>; measures: Array<Record<string, unknown>> }> };
+    model.tables[0]!.columns.push({ type: 'calculated', name: 'Net', dataType: 'decimal', expression: 'VAR x = 1 RETURN [Profit] - x' });
+    const del = await change([{ action: 'delete_calculated_column', table: 'Sales', name: 'Profit' }], router({}, bim));
+    expect(texts(del.result).join(' ')).toContain('column');
+    expect(calls(del.fetchImpl, '/updateDefinition')).toHaveLength(0);
+    const renamed = await change([{ action: 'update_column', table: 'Sales', name: 'Profit', newName: 'Margin' }], router({}, bim));
+    expect(renamed.result.isError, texts(renamed.result).join(' ')).toBeUndefined();
+    const columns = (sentBim(renamed.fetchImpl).bim.model as typeof model).tables[0]!.columns;
+    expect(columns.find(c => c.name === 'Net')!.expression).toBe('VAR x = 1 RETURN [Margin] - x');
+
+    model.roles[0]!.tablePermissions = [{ name: 'Customer', filterExpression: ['Customer[Region]', '  = "Nordic"'] }];
+    const rel = await change([{ action: 'delete_relationship', fromTable: 'Sales', fromColumn: 'CustomerKey', toTable: 'Customer', toColumn: 'CustomerKey' }], router({}, bim));
+    expect(texts(rel.result).join(' ')).toContain('row-level security');
+  });
+
+  it('lets a calculated column use a measure made in the same call', async () => {
+    const fetchImpl = router({
+      [`POST ${QUERIES}`]: (_url, init) => {
+        const query = JSON.parse(String(init.body)).queries[0].query as string;
+        return query.includes("COLUMN 'Sales'[Band]") && !query.includes("MEASURE 'Sales'[Avg Sale]") ? new Response('bad', { status: 400 }) : ok();
+      },
+    });
+    const { result } = await change(
+      [
+        { action: 'create_measure', table: 'Sales', name: 'Avg Sale', expression: 'AVERAGE(Sales[Amount])' },
+        { action: 'create_calculated_column', table: 'Sales', name: 'Band', expression: 'IF(Sales[Amount] > [Avg Sale], "High", "Low")' },
+      ],
+      fetchImpl,
+    );
+    expect(result.isError, texts(result).join(' ')).toBeUndefined();
+  });
   it('reports a write as unknown when Power BI accepted it but asking how it ended failed', async () => {
     const op = 'cccccccc-bbbb-cccc-dddd-eeeeeeeeeeee';
     const fetchImpl = router({
