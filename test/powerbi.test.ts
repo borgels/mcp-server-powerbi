@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { columnRef, daxErrorOfText, measureRef, QUERY_NOT_ACCEPTED, stringLiteral, summarizeDax } from '../src/powerbi/dax.js';
 import { classifyDaxError } from '../src/errors.js';
-import { BASE, gateway, stubFetch } from './helpers.js';
+import { BASE, gateway, stubFetch, texts } from './helpers.js';
 import { createPowerbiGateway, type GatewayJsonObject } from '../src/gateway.js';
 
 const originalEnv = { ...process.env };
@@ -217,28 +217,74 @@ describe('powerbi_query', () => {
 });
 
 describe('powerbi_model_columns', () => {
-  it('groups COLUMNSTATISTICS by table and leaves out the hidden row number columns', async () => {
-    const { gw, fetchImpl } = gateway({
-      [`POST ${BASE}/datasets/${D}/executeQueries`]: {
-        body: rows([
-          { '[Table Name]': 'Sales', '[Column Name]': 'RowNumber-2662979B-1795-4F74-8F37-6A1BA8059B61', '[Min]': 1 },
-          { '[Table Name]': 'Sales', '[Column Name]': 'Amount', '[Min]': 1 },
-          { '[Table Name]': 'Sales', '[Column Name]': 'Region', '[Min]': 'A' },
-          { '[Table Name]': 'Date', '[Column Name]': 'Date', '[Min]': '2020-01-01' },
-        ]),
-      },
+  const columnStats = rows([
+    { '[Table Name]': 'Sales', '[Column Name]': 'RowNumber-2662979B-1795-4F74-8F37-6A1BA8059B61', '[Min]': 1 },
+    { '[Table Name]': 'Sales', '[Column Name]': 'Amount', '[Min]': 1 },
+    { '[Table Name]': 'Sales', '[Column Name]': 'Region', '[Min]': 'A' },
+    { '[Table Name]': 'Date', '[Column Name]': 'Date', '[Min]': '2020-01-01' },
+  ]);
+
+  /** A gateway whose DAX queries are answered by the query text. */
+  function byQuery(answers: Record<string, () => Response>) {
+    const fetchImpl = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      const query = (JSON.parse(String(init?.body)) as { queries: Array<{ query: string }> }).queries[0]!.query;
+      const answer = answers[query];
+      return answer ? answer() : Response.json({ message: 'no stub' }, { status: 404 });
+    });
+    const gw = createPowerbiGateway({ accessToken: 'tttt-gggg-wwww-vvvv-1', baseUrl: BASE, fetchImpl: fetchImpl as unknown as typeof fetch });
+    return { gw, fetchImpl };
+  }
+
+  it('groups COLUMNSTATISTICS by table, leaves out the row number columns, and adds measures and relationships from INFO.VIEW', async () => {
+    const { gw, fetchImpl } = byQuery({
+      'EVALUATE COLUMNSTATISTICS()': () => Response.json(columnStats),
+      'EVALUATE INFO.VIEW.MEASURES()': () =>
+        Response.json(
+          rows([
+            { '[ID]': 1, '[Name]': 'Revenue', '[Table]': 'Sales', '[Expression]': 'SUM(Sales[Amount])', '[FormatString]': '#,##0', '[DisplayFolder]': '', '[Description]': 'Net sales', '[IsHidden]': false },
+            { '[ID]': 2, '[Name]': 'Helper', '[Table]': 'Sales', '[Expression]': '1', '[IsHidden]': true },
+          ]),
+        ),
+      'EVALUATE INFO.VIEW.RELATIONSHIPS()': () =>
+        Response.json(rows([{ '[Name]': 'r1', '[FromTable]': 'Sales', '[FromColumn]': 'OrderDate', '[ToTable]': 'Date', '[ToColumn]': 'Date', '[IsActive]': true }])),
     });
     const result = await gw.callTool('model_columns', { datasetId: D });
+    expect(result.isError, texts(result).join(' ')).toBeUndefined();
     expect(result.structuredContent).toEqual({
       tables: [
-        { name: 'Sales', columns: ['Amount', 'Region'] },
-        { name: 'Date', columns: ['Date'] },
+        {
+          name: 'Sales',
+          columns: ['Amount', 'Region'],
+          measures: [
+            { name: 'Revenue', expression: 'SUM(Sales[Amount])', formatString: '#,##0', displayFolder: null, description: 'Net sales', isHidden: false },
+            { name: 'Helper', expression: '1', formatString: null, displayFolder: null, description: null, isHidden: true },
+          ],
+        },
+        { name: 'Date', columns: ['Date'], measures: [] },
       ],
+      relationships: [{ fromTable: 'Sales', fromColumn: 'OrderDate', toTable: 'Date', toColumn: 'Date', isActive: true }],
+      measuresListed: true,
     });
-    expect(bodyOf(fetchImpl)).toMatchObject({ queries: [{ query: 'EVALUATE COLUMNSTATISTICS()' }] });
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+  });
+
+  it('still lists tables and columns when Power BI does not offer INFO.VIEW, but not when access is refused', async () => {
+    const notOffered = byQuery({
+      'EVALUATE COLUMNSTATISTICS()': () => Response.json(columnStats),
+      'EVALUATE INFO.VIEW.MEASURES()': () => Response.json({ error: { 'pbi.error': { details: [{ detail: { value: "Failed to resolve name 'INFO.VIEW.MEASURES'." } }] } } }, { status: 400 }),
+    });
+    const result = await notOffered.gw.callTool('model_columns', { datasetId: D });
+    expect(result.isError, texts(result).join(' ')).toBeUndefined();
+    expect(result.structuredContent).toMatchObject({ measuresListed: false, relationships: [], tables: [{ name: 'Sales', measures: [] }, { name: 'Date' }] });
+
+    const throttled = byQuery({
+      'EVALUATE COLUMNSTATISTICS()': () => Response.json(columnStats),
+      'EVALUATE INFO.VIEW.MEASURES()': () => new Response(null, { status: 403 }),
+    });
+    const refused = await throttled.gw.callTool('model_columns', { datasetId: D });
+    expect(refused.isError).toBe(true);
   });
 });
-
 describe('workspaces, reports and models', () => {
   it('lists workspaces, filtered by name', async () => {
     const { gw } = gateway({

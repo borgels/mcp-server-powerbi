@@ -298,9 +298,40 @@ export const modelColumnsOutputShape = {
     z.strictObject({
       name: z.string(),
       columns: z.array(z.string()),
+      measures: z
+        .array(
+          z.strictObject({
+            name: z.string(),
+            expression: z.string().nullable().describe('The DAX of the measure.'),
+            formatString: z.string().nullable(),
+            displayFolder: z.string().nullable(),
+            description: z.string().nullable(),
+            isHidden: z.boolean(),
+          }),
+        )
+        .describe('The measures of the table, for powerbi_summarize and DAX queries.'),
     }),
   ),
+  relationships: z
+    .array(z.strictObject({ fromTable: z.string(), fromColumn: z.string(), toTable: z.string(), toColumn: z.string(), isActive: z.boolean() }))
+    .describe('How the tables are related (the many side first).'),
+  measuresListed: z.boolean().describe('False when Power BI did not list measures and relationships for this model (INFO.VIEW functions not available).'),
 };
+
+/** The DAX for the model's measures and relationships: INFO.VIEW functions, which anyone who may query the model can run. */
+export const MODEL_MEASURES_DAX = 'EVALUATE INFO.VIEW.MEASURES()';
+export const MODEL_RELATIONSHIPS_DAX = 'EVALUATE INFO.VIEW.RELATIONSHIPS()';
+
+/** A value from a row of an INFO.VIEW table, by the first column name present (Power BI writes them as `[Name]`). */
+function field(row: Cell[], columns: string[], ...names: string[]): Cell {
+  for (const name of names) {
+    const index = columns.findIndex(c => c === `[${name}]` || c.toLowerCase() === `[${name.toLowerCase()}]`);
+    if (index >= 0) return row[index] ?? null;
+  }
+  return null;
+}
+
+const textOrNull = (value: Cell) => (typeof value === 'string' && value !== '' ? value : null);
 
 /** The DAX for the model's columns. COLUMNSTATISTICS() lists tables and columns; it does not list measures. */
 export const MODEL_COLUMNS_DAX = 'EVALUATE COLUMNSTATISTICS()';
@@ -323,5 +354,50 @@ export async function modelColumns(client: UpstreamClient, input: { workspaceId?
       byTable.set(tableName, list);
     }
   }
-  return { tables: [...byTable.entries()].map(([name, columns]) => ({ name, columns })) };
+  // Measures and relationships through INFO.VIEW: readable by anyone who may query the model, no permission to change
+  // it needed. A model or engine without them still gets its tables and columns.
+  type Measure = { name: string; expression: string | null; formatString: string | null; displayFolder: string | null; description: string | null; isHidden: boolean };
+  const measuresByTable = new Map<string, Measure[]>();
+  let relationships: Array<{ fromTable: string; fromColumn: string; toTable: string; toColumn: string; isActive: boolean }> = [];
+  let measuresListed = true;
+  try {
+    const measures = tableOf(await execute(client, input.workspaceId, input.datasetId, MODEL_MEASURES_DAX), 100_000);
+    for (const row of measures.rows) {
+      const table = field(row, measures.columns, 'Table', 'TableName');
+      const name = field(row, measures.columns, 'Name');
+      if (typeof table !== 'string' || typeof name !== 'string') continue;
+      const list = measuresByTable.get(table) ?? [];
+      list.push({
+        name,
+        expression: textOrNull(field(row, measures.columns, 'Expression')),
+        formatString: textOrNull(field(row, measures.columns, 'FormatString')),
+        displayFolder: textOrNull(field(row, measures.columns, 'DisplayFolder')),
+        description: textOrNull(field(row, measures.columns, 'Description')),
+        isHidden: field(row, measures.columns, 'IsHidden') === true,
+      });
+      measuresByTable.set(table, list);
+    }
+    const rels = tableOf(await execute(client, input.workspaceId, input.datasetId, MODEL_RELATIONSHIPS_DAX), 100_000);
+    relationships = rels.rows.flatMap(row => {
+      const fromTable = field(row, rels.columns, 'FromTable', 'FromTableName');
+      const fromColumn = field(row, rels.columns, 'FromColumn', 'FromColumnName');
+      const toTable = field(row, rels.columns, 'ToTable', 'ToTableName');
+      const toColumn = field(row, rels.columns, 'ToColumn', 'ToColumnName');
+      if ([fromTable, fromColumn, toTable, toColumn].some(v => typeof v !== 'string')) return [];
+      return [{ fromTable: fromTable as string, fromColumn: fromColumn as string, toTable: toTable as string, toColumn: toColumn as string, isActive: field(row, rels.columns, 'IsActive') !== false }];
+    });
+  } catch (error) {
+    // Only a query Power BI did not accept means "not available"; anything else (throttling, access) is the answer.
+    const refused = error instanceof PowerbiHttpError ? error.status === 400 : error instanceof Error && daxErrorOfText(error.message) !== undefined;
+    if (!refused) throw error;
+    measuresByTable.clear();
+    relationships = [];
+    measuresListed = false;
+  }
+  for (const table of measuresByTable.keys()) if (!byTable.has(table)) byTable.set(table, []);
+  return {
+    tables: [...byTable.entries()].map(([name, columns]) => ({ name, columns, measures: measuresByTable.get(name) ?? [] })),
+    relationships,
+    measuresListed,
+  };
 }
