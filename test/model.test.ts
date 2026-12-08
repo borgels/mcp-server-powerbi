@@ -408,6 +408,21 @@ describe('powerbi_change_model', () => {
     expect(texts(b.result).join(' ')).toContain('someone changed the model');
     expect(calls(modelChanged, '/updateDefinition')).toHaveLength(0);
 
+    // The same model written out differently (indentation, key order) is not a change.
+    let m = 0;
+    const reserialised = router({
+      [`POST ${MODEL}/getDefinition`]: () => {
+        if (++m === 1) return Response.json(definitionAnswer());
+        const answer = definitionAnswer();
+        const bim = sampleBim();
+        const reordered = Object.fromEntries(Object.entries(bim).reverse());
+        answer.definition.parts[0]!.payload = Buffer.from(`﻿${JSON.stringify(reordered, null, 4)}`, 'utf8').toString('base64');
+        return Response.json(answer);
+      },
+    });
+    const same = await change([item], reserialised);
+    expect(same.result.isError, texts(same.result).join(' ')).toBeUndefined();
+
     let n = 0;
     const unreadable = router({
       [`POST ${MODEL}/getDefinition`]: () => (++n === 1 ? Response.json(definitionAnswer()) : Response.json({ errorCode: 'ItemNotFound' }, { status: 404 })),

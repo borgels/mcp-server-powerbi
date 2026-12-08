@@ -1105,7 +1105,16 @@ function refused(rows: Array<{ index: number; reason: string }>): never {
   );
 }
 
-/** The definition as read, in a form to compare: model.bim canonically, the other parts as sent (sorted by path). */
+/** A part's text as JSON when it is JSON (so whitespace and key order do not count), else as it is. */
+function jsonOrText(text: string): unknown {
+  try {
+    return JSON.parse(text.replace(/^﻿/, '')) as unknown;
+  } catch {
+    return text;
+  }
+}
+
+/** The definition as read, in a form to compare: model.bim and JSON parts canonically, other parts as text (by path). */
 function definitionFingerprint(definition: Definition): { bim: string; roles: string; others: string } {
   return {
     bim: canonical(definition.bim),
@@ -1113,7 +1122,7 @@ function definitionFingerprint(definition: Definition): { bim: string; roles: st
     others: canonical(
       definition.parts
         .filter(part => part.path !== 'model.bim')
-        .map(part => ({ path: part.path, payload: decode(part.payload) }))
+        .map(part => ({ path: part.path, payload: jsonOrText(decode(part.payload)) }))
         .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)),
     ),
   };
@@ -1124,7 +1133,10 @@ async function unchangedSinceRead(client: UpstreamClient, workspaceId: string, d
   try {
     now = definitionFingerprint(await readDefinition(client, workspaceId, datasetId));
   } catch (error) {
-    throw new BatchRefusedError(`Nothing was changed: the model could not be read again just before writing, to see that no one changed it meanwhile. ${(error as Error).message}`);
+    // The error itself is kept, so a host still sees its HTTP status.
+    throw Object.assign(error as Error, {
+      message: `Nothing was changed: the model could not be read again just before writing, to see that no one changed it meanwhile. ${(error as Error).message}`,
+    });
   }
   if (now.roles !== asRead.roles) {
     throw new BatchRefusedError('Nothing was changed: the model\'s security roles were changed while this call was being checked. Read the model again and send the changes again.');
