@@ -1,5 +1,5 @@
 import { ConfigError, readEnvBoolean, readEnvInteger, readEnvString, type Env } from '../config-env.js';
-import { PowerbiHttpError, describeUrl, parseRetryAfterMs, requestIdFrom, SecretRedactor, UpstreamRedirectError } from '../errors.js';
+import { classifyDaxError, PowerbiHttpError, type DaxErrorClass, describeUrl, parseRetryAfterMs, requestIdFrom, SecretRedactor, UpstreamRedirectError } from '../errors.js';
 import { USER_AGENT } from '../version.js';
 
 export interface PowerbiClientOptions {
@@ -309,7 +309,7 @@ export class PowerbiClient implements UpstreamClient {
     if (!EXECUTE_QUERIES_PATH.test(path)) {
       throw new Error('Refused: not a DAX query path.');
     }
-    return this.request<T>('POST', this.buildUrl(path), body);
+    return this.request<T>('POST', this.buildUrl(path), body, undefined, 'dax');
   }
 
   async postAccepted(path: string, body: unknown): Promise<{ requestId: string | null }> {
@@ -350,7 +350,7 @@ export class PowerbiClient implements UpstreamClient {
     url: string,
     body?: unknown,
     onHeaders?: (headers: Headers, status: number) => void,
-    readErrorCode = false,
+    readError: boolean | 'dax' = false,
   ): Promise<T> {
     const headers = this.headers();
     const init: RequestInit = { method, headers };
@@ -371,13 +371,19 @@ export class PowerbiClient implements UpstreamClient {
       if (!response.ok) {
         // The body is the vendor's text: it is never read into an error, a result or an audit record. From a Fabric
         // answer only its errorCode is kept, and only when it is one of KNOWN_FABRIC_ERROR_CODES.
-        const code = readErrorCode ? await knownErrorCode(response) : (await discardBody(response), undefined);
+        // From a DAX query's error only the kind of error is kept (classifyDaxError), never its text.
+        let code: string | undefined;
+        let daxError: DaxErrorClass | undefined;
+        if (readError === 'dax') daxError = await daxErrorOf(response);
+        else if (readError) code = await knownErrorCode(response);
+        else await discardBody(response);
         throw new PowerbiHttpError({
           status: response.status,
           url: describeUrl(url),
           retryAfter: response.headers.get('retry-after') ?? undefined,
           requestId: requestIdFrom(response.headers),
           ...(code ? { code } : {}),
+          ...(daxError ? { daxError } : {}),
         });
       }
 
@@ -727,6 +733,23 @@ function operationIdFrom(headers: Headers): string | null {
 /** A wait between polls: at least 1 s, at most 10 s. */
 function clampWait(ms: number): number {
   return Math.min(10_000, Math.max(1_000, Math.round(ms)));
+}
+
+/** The kind of a DAX query's error (classifyDaxError); nothing else of the answer is kept. At most 64 KB is read. */
+async function daxErrorOf(response: Response): Promise<DaxErrorClass> {
+  try {
+    const { bytes, exceeded } = await readUpTo(response, 64 * 1024);
+    if (exceeded) return classifyDaxError(undefined, response.status);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+    } catch {
+      parsed = new TextDecoder().decode(bytes);
+    }
+    return classifyDaxError(parsed, response.status);
+  } catch {
+    return classifyDaxError(undefined, response.status);
+  }
 }
 
 /**

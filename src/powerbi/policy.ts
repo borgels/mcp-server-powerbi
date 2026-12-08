@@ -35,6 +35,11 @@ export type AuditSink = (record: Readonly<Record<string, unknown>>) => void | Pr
 export interface InstancePolicy {
   /** Allow write tools. Default false. */
   enableWrites?: boolean;
+  /**
+   * Change semantic models without first letting Power BI check new DAX with a query (default false). Only for a
+   * person who cannot run DAX queries; the caller of a tool can never turn the check off.
+   */
+  skipDaxCheck?: boolean;
   /** Tools turned off on this instance, with or without the prefix. Must name known tools. */
   disabledTools?: readonly string[];
   /**
@@ -49,6 +54,7 @@ export interface InstancePolicy {
 /** An InstancePolicy, checked and normalised. */
 export interface ResolvedInstancePolicy {
   readonly enableWrites: boolean;
+  readonly skipDaxCheck: boolean;
   readonly disabledTools: ReadonlySet<string>;
   readonly audit?: AuditSink;
 }
@@ -71,6 +77,9 @@ export function resolveInstancePolicy(policy: InstancePolicy, knownTools: readon
   if (policy.enableWrites !== undefined && typeof policy.enableWrites !== 'boolean') {
     throw new ConfigError('policy.enableWrites must be a boolean');
   }
+  if (policy.skipDaxCheck !== undefined && typeof policy.skipDaxCheck !== 'boolean') {
+    throw new ConfigError('policy.skipDaxCheck must be a boolean');
+  }
   if (policy.disabledTools !== undefined && !Array.isArray(policy.disabledTools)) {
     throw new ConfigError('policy.disabledTools must be an array of tool names');
   }
@@ -88,6 +97,7 @@ export function resolveInstancePolicy(policy: InstancePolicy, knownTools: readon
   }
   return Object.freeze({
     enableWrites: policy.enableWrites === true,
+    skipDaxCheck: policy.skipDaxCheck === true,
     disabledTools: disabled,
     ...(policy.audit ? { audit: policy.audit } : {}),
   });
@@ -142,6 +152,15 @@ export function writesEnabled(): boolean {
   return readEnvBoolean('POWERBI_ENABLE_WRITES', false);
 }
 
+/** True when the host turned off the DAX check before a model change (POWERBI_SKIP_DAX_CHECK or the policy). */
+export function daxCheckSkipped(): boolean {
+  const hosted = currentInstancePolicy();
+  if (hosted) {
+    return hosted.skipDaxCheck;
+  }
+  return readEnvBoolean('POWERBI_SKIP_DAX_CHECK', false);
+}
+
 /** Tool names are accepted with or without the prefix, case-insensitively. */
 export function canonicalToolName(name: string): string {
   const lower = name.trim().toLowerCase();
@@ -167,6 +186,7 @@ export function isToolDisabled(toolName: string): boolean {
  */
 export function validatePolicyConfig(knownTools: readonly string[]): void {
   writesEnabled();
+  daxCheckSkipped();
   const known = new Set(knownTools);
   const unknown = [...disabledTools()].filter(name => !known.has(name));
   if (unknown.length > 0) {

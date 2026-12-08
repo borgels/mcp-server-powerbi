@@ -1,4 +1,5 @@
 import { z } from 'zod/v4';
+import { classifyDaxError, daxErrorSentence, PowerbiHttpError, type DaxErrorClass } from '../errors.js';
 import type { UpstreamClient } from './client.js';
 import { asObject, datasetPath } from './resources.js';
 
@@ -30,9 +31,22 @@ export const summarizeOutputShape = {
   dax: z.string().describe('The DAX query that was run.'),
 };
 
-/** The fixed text for a query Power BI answered with an error inside a successful body. Never Power BI's own text. */
+/** The fixed text for a query Power BI did not accept, of no kind we tell apart. Never Power BI's own text. */
 export const QUERY_NOT_ACCEPTED =
   'Power BI did not accept the DAX query. Check the table, column and measure names (powerbi_model_columns lists the columns) and the DAX syntax.';
+
+const QUERY_NAMES = 'powerbi_model_columns lists the columns, powerbi_model_definition the measures.';
+
+/** Our text for a DAX query Power BI refused, by the kind of error: it says the kind as `(DAX error: <kind>)`. */
+export function queryNotAccepted(kind: DaxErrorClass): string {
+  return kind === 'other' ? `${QUERY_NOT_ACCEPTED} (DAX error: other)` : daxErrorSentence(kind, QUERY_NAMES);
+}
+
+/** The kind of DAX error our text names, for a host that words it its own way; undefined when it names none. */
+export function daxErrorOfText(text: string): DaxErrorClass | undefined {
+  const kind = /\(DAX error: (syntax|unknown name|timeout|other)\)/.exec(text)?.[1];
+  return kind === undefined ? undefined : (kind.replace(' ', '_') as DaxErrorClass);
+}
 
 type Cell = z.infer<typeof cell>;
 
@@ -49,7 +63,7 @@ export function tableOf(answer: unknown, maxRows: number) {
   const results = Array.isArray(top.results) ? top.results.map(asObject) : [];
   const first = results[0];
   if (top.error !== undefined || first === undefined || first.error !== undefined) {
-    throw new Error(QUERY_NOT_ACCEPTED);
+    throw new Error(queryNotAccepted(classifyDaxError([top.error, first?.error])));
   }
   const tables = Array.isArray(first.tables) ? first.tables.map(asObject) : [];
   const rawRows = Array.isArray(tables[0]?.rows) ? (tables[0]?.rows as unknown[]).map(asObject) : [];
@@ -73,6 +87,18 @@ export function tableOf(answer: unknown, maxRows: number) {
 }
 
 async function execute(client: UpstreamClient, workspaceId: string | undefined, datasetId: string, dax: string) {
+  try {
+    return await sendQuery(client, workspaceId, datasetId, dax);
+  } catch (error) {
+    // A refused query (400) or one Power BI stopped (timeout): say which kind of error, in our words.
+    if (error instanceof PowerbiHttpError && error.daxError !== undefined && (error.status === 400 || error.daxError === 'timeout')) {
+      throw Object.assign(error, { message: `${queryNotAccepted(error.daxError)} ${error.message}` });
+    }
+    throw error;
+  }
+}
+
+async function sendQuery(client: UpstreamClient, workspaceId: string | undefined, datasetId: string, dax: string) {
   return client.executeQueries(`${datasetPath(workspaceId, datasetId)}/executeQueries`, {
     queries: [{ query: dax }],
     serializerSettings: { includeNulls: true },

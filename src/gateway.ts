@@ -52,7 +52,8 @@ import {
 export type { AuditSink, InstancePolicy } from './powerbi/policy.js';
 export { ACT_AS_REFUSALS, ACT_AS_TEXTS } from './act-as.js';
 export { MAX_BATCH_ITEMS } from './batch.js';
-export { QUERY_NOT_ACCEPTED } from './powerbi/dax.js';
+export { daxErrorOfText, QUERY_NOT_ACCEPTED } from './powerbi/dax.js';
+export type { DaxErrorClass } from './errors.js';
 
 /**
  * The delegated permissions on the Power BI Service (resource https://analysis.windows.net/powerbi/api) the tools

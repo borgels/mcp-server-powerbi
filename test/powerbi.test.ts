@@ -1,6 +1,6 @@
 // Power BI's own tools against a stubbed REST API: the paths, the fixed forms, the DAX built from names and the limits.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { columnRef, measureRef, QUERY_NOT_ACCEPTED, stringLiteral, summarizeDax } from '../src/powerbi/dax.js';
+import { columnRef, daxErrorOfText, measureRef, QUERY_NOT_ACCEPTED, stringLiteral, summarizeDax } from '../src/powerbi/dax.js';
 import { BASE, gateway, stubFetch } from './helpers.js';
 import { createPowerbiGateway, type GatewayJsonObject } from '../src/gateway.js';
 
@@ -135,8 +135,30 @@ describe('powerbi_query', () => {
     });
     const result = await gw.callTool('query', { datasetId: D, query: 'EVALUATE x' });
     expect(result.isError).toBe(true);
-    expect(result.content[0]?.text).toBe(QUERY_NOT_ACCEPTED);
+    expect(result.content[0]?.text).toBe(`${QUERY_NOT_ACCEPTED} (DAX error: other)`);
     expect(JSON.stringify(result)).not.toContain('Vendor');
+  });
+
+  it('names the kind of DAX error Power BI reports, in our own words', async () => {
+    const cases: Array<[unknown, number, string]> = [
+      [{ error: { code: 'DatasetExecuteQueriesError', 'pbi.error': { details: [{ code: 'DetailsMessage', detail: { value: "Query (1, 12) The syntax for 'Secret' is incorrect." } }] } } }, 400, 'syntax'],
+      [{ error: { 'pbi.error': { details: [{ detail: { value: "Column 'Secret' in table 'Hidden' cannot be found or may not be used in this expression." } }] } } }, 400, 'unknown name'],
+      [{ error: { 'pbi.error': { details: [{ detail: { value: 'The query exceeded the time limit.' } }] } } }, 400, 'timeout'],
+      [{ error: { message: 'Something about Secret' } }, 400, 'other'],
+    ];
+    for (const [body, status, kind] of cases) {
+      const { gw } = gateway({ [`POST ${BASE}/datasets/${D}/executeQueries`]: { status, body } });
+      const result = await gw.callTool('query', { datasetId: D, query: 'EVALUATE x' });
+      expect(result.isError).toBe(true);
+      const text = String(result.content[0]?.text);
+      expect(text).toContain(`(DAX error: ${kind})`);
+      expect(daxErrorOfText(text)).toBe(kind.replace(' ', '_'));
+      expect(text).not.toContain('Secret');
+      expect(result.failure).toEqual({ httpStatus: status });
+    }
+    const inBody = gateway({ [`POST ${BASE}/datasets/${D}/executeQueries`]: { body: { results: [{ error: { message: "Failed to resolve name 'Secret'." } }] } } });
+    const result = await inBody.gw.callTool('query', { datasetId: D, query: 'EVALUATE x' });
+    expect(String(result.content[0]?.text)).toContain('(DAX error: unknown name)');
   });
 
   it('explains a refusal by status: Build permission and the tenant setting on 403', async () => {

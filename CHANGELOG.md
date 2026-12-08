@@ -9,6 +9,11 @@
   changed calculated column that reads a table a row filter reaches unless it stays in its own row (its own table's
   columns, RELATED and row functions), or a column column-level security hides. Changes to measures, calculation items
   or relationships under calculated columns and tables already in the model are checked the same way.
+- DAX errors are classified: `powerbi_query`, `powerbi_summarize` and `powerbi_change_model` say whether Power BI
+  refused the DAX for its syntax, an unknown name or a timeout, as `(DAX error: <kind>)` in our own words; the gateway
+  exports `daxErrorOfText` for a host that words it its own way.
+- Breaking: `powerbi_change_model` no longer takes `checkDax` (sending it is now an input error): only the host can turn the DAX check off
+  (`POWERBI_SKIP_DAX_CHECK` or `skipDaxCheck` in the instance policy).
 
 ## 0.3.0
 
