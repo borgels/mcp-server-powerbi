@@ -6,8 +6,9 @@
   read, so a change made meanwhile (to the security roles above all) is not overwritten.
 - `powerbi_change_model` no longer widens row-level security indirectly: it refuses to change the expression of a
   measure or calculated column a role's row filter depends on (also through other measures and columns), and a new or
-  changed calculated column that reads a table a row filter reaches, or a column column-level security hides, unless
-  it stays in its own row (its own table's columns and row functions).
+  changed calculated column that reads a table a row filter reaches unless it stays in its own row (its own table's
+  columns, RELATED and row functions), or a column column-level security hides. Changes to measures, calculation items
+  or relationships under calculated columns and tables already in the model are checked the same way.
 
 ## 0.3.0
 
